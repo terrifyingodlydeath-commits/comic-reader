@@ -1,0 +1,70 @@
+name: Build and Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.8"
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Stage APK asset
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk ComicFoldReader-debug.apk
+          ls -lh ComicFoldReader-debug.apk
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" ComicFoldReader-debug.apk --clobber
+          else
+            gh release create "$TAG_NAME" ComicFoldReader-debug.apk \
+              --title "ComicFold Reader ${TAG_NAME} (Debug APK)" \
+              --notes "Native Android (Kotlin + Jetpack Compose) debug build of ComicFold Reader.
+
+          ### Features
+          - Fold-style 3D page-turn animation with dual-page foldable spread support
+          - Automatic foldable posture detection via Jetpack WindowManager
+          - Local archive loader for \`.cbz\` and \`.pdf\` files with \`LruCache\` prefetching
+          - Built-in 8-page sample comic (\`ASTRO FOLD #1\`)
+
+          ### Install Notes
+          - Package: \`com.comicfold.reader\` (\`minSdk 26\`)
+          - Signed with debug key (installable on Android 8.0+)"
+          fi
