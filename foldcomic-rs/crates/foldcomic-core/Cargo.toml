@@ -1,0 +1,19 @@
+[package]
+name = "foldcomic-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core comic reader engine for FOLDCOMIC: 2D spine-constrained page curl physics, virtual spread planner, CBZ/image archive loader, auto-crop, and reading analytics."
+
+[features]
+default = ["sample-svg"]
+sample-svg = ["dep:resvg"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2.0"
+resvg = { version = "0.44", optional = true }

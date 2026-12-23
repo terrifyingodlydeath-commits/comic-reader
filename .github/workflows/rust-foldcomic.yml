@@ -1,0 +1,50 @@
+name: Build and Test Rust FOLDCOMIC
+
+on:
+  push:
+    branches: ["feat/foldcomic-rust", "main"]
+    paths:
+      - "foldcomic-rs/**"
+      - ".github/workflows/rust-foldcomic.yml"
+  pull_request:
+    paths:
+      - "foldcomic-rs/**"
+      - ".github/workflows/rust-foldcomic.yml"
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux graphics dev dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Run unit tests
+        working-directory: foldcomic-rs
+        run: cargo test --workspace --locked
+
+      - name: Run clippy
+        working-directory: foldcomic-rs
+        run: cargo clippy --workspace --all-targets
+
+      - name: Build release binary
+        working-directory: foldcomic-rs
+        run: cargo build --workspace --release
+
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: foldcomic-app-linux-x86_64
+          path: foldcomic-rs/target/release/foldcomic-app
