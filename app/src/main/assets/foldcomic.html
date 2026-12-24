@@ -35,6 +35,10 @@
       --safe-bottom: env(safe-area-inset-bottom, 0px);
       --safe-left: env(safe-area-inset-left, 0px);
       --safe-right: env(safe-area-inset-right, 0px);
+      --page-warmth-color: rgba(255, 148, 42, 0);
+      --page-dimmer-color: rgba(0, 0, 0, 0);
+      --paper-tex-image: none;
+      --paper-tex-opacity: 0;
     }
 
     *, *::before, *::after {
@@ -844,8 +848,27 @@
       padding-bottom: calc(48px + var(--safe-bottom));
     }
 
-    .webtoon-page-slot { width: 100%; position: relative; background: #0c0c10; line-height: 0; flex-shrink: 0; }
-    .webtoon-page-slot canvas { width: 100%; height: auto; display: block; }
+    .webtoon-page-slot { width: 100%; position: relative; isolation: isolate; background: #0c0c10; line-height: 0; flex-shrink: 0; }
+    .webtoon-page-slot canvas { width: 100%; height: auto; display: block; position: relative; z-index: 0; transition: filter 0.18s ease; }
+    .webtoon-page-slot .webtoon-paper-tex { position: absolute; inset: 0; pointer-events: none; z-index: 1; opacity: 0; mix-blend-mode: soft-light; background-size: 180px 180px; background-image: var(--paper-tex-image); }
+    #webtoonZoomWrap.has-paper-tex .webtoon-page-slot .webtoon-paper-tex { opacity: var(--paper-tex-opacity); }
+    #webtoonZoomWrap.has-warmth .webtoon-page-slot::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: var(--page-warmth-color);
+      mix-blend-mode: multiply;
+      z-index: 2;
+    }
+    #webtoonZoomWrap.has-dimmer .webtoon-page-slot::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: var(--page-dimmer-color);
+      z-index: 3;
+    }
     .webtoon-page-slot.loading { animation: pagePulse 1.05s ease-in-out infinite; }
 
     .reader-stage {
@@ -872,17 +895,20 @@
 
     .book-frame {
       position: relative;
+      isolation: isolate;
       box-shadow: 0 24px 70px rgba(0, 0, 0, 0.72);
       background: #0a0a0d;
       transform-origin: center center;
-      transition: filter 0.18s ease;
     }
 
-    .contrast-boost {
+    #bookFrame.contrast-boost #baseCanvas,
+    #bookFrame.contrast-boost #curlCanvas,
+    #webtoonZoomWrap.contrast-boost .webtoon-page-slot canvas {
       filter: contrast(1.18) brightness(0.97) saturate(1.06);
     }
 
-    #baseCanvas, #curlCanvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    #baseCanvas, #curlCanvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; transition: filter 0.18s ease; }
+    #baseCanvas { z-index: 1; }
     #curlCanvas { pointer-events: none; z-index: 3; }
 
     #loadingLayer { position: absolute; inset: 0; display: flex; pointer-events: none; z-index: 2; }
@@ -893,9 +919,9 @@
 
     #paperTextureOverlay { position: absolute; inset: 0; pointer-events: none; z-index: 4; opacity: 0; mix-blend-mode: soft-light; background-size: 180px 180px; transition: opacity 0.2s var(--ease); }
 
-    /* Warmth & Dimmer overlays sit over comic stage, below HUD/sheets */
-    #warmthOverlay { position: fixed; inset: 0; pointer-events: none; background: rgba(255, 148, 42, 0); mix-blend-mode: multiply; z-index: 34; transition: background-color 0.12s linear; }
-    #dimmerOverlay { position: fixed; inset: 0; pointer-events: none; background: rgba(0, 0, 0, 0); z-index: 35; transition: background-color 0.12s linear; }
+    /* Warmth & Dimmer overlays strictly sit inside #bookFrame over the comic/PDF page only */
+    #warmthOverlay { position: absolute; inset: 0; pointer-events: none; background: rgba(255, 148, 42, 0); mix-blend-mode: multiply; z-index: 5; }
+    #dimmerOverlay { position: absolute; inset: 0; pointer-events: none; background: rgba(0, 0, 0, 0); z-index: 6; }
 
     /* ============================================================
        FLOATING GLASS READER TOP PILL & CONTROLS BAR
@@ -1654,6 +1680,8 @@
           </div>
           <canvas id="curlCanvas"></canvas>
           <div id="paperTextureOverlay"></div>
+          <div id="warmthOverlay" class="hidden" aria-hidden="true"></div>
+          <div id="dimmerOverlay" class="hidden" aria-hidden="true"></div>
         </div>
       </div>
     </div>
@@ -1719,10 +1747,10 @@
     <div class="sheet-group-label">Display &amp; OLED</div>
     <div class="setting-row">
       <div class="setting-label">
-        <span>Screen Brightness</span>
+        <span>Page Brightness</span>
         <span id="brightnessVal" class="setting-val">100%</span>
       </div>
-      <input id="brightnessSlider" class="setting-slider" type="range" min="30" max="100" value="100" aria-label="Screen Brightness" />
+      <input id="brightnessSlider" class="setting-slider" type="range" min="30" max="100" value="100" aria-label="Page Brightness" />
     </div>
 
     <div class="setting-row">
@@ -1796,10 +1824,6 @@
     <div id="coverSheetList" class="action-sheet-list"></div>
   </aside>
 
-  <!-- Stage Overlays -->
-  <div id="warmthOverlay"></div>
-  <div id="dimmerOverlay"></div>
-
   <!-- Inline Modal (also used for Jump to Page) -->
   <div id="modalOverlay" class="hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
@@ -1829,15 +1853,40 @@
       };
 
       const PDFJS_WORKER_SRC = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+      let resolvedPdfWorkerUrl = null;
+      let pdfWorkerFetchPromise = null;
+      async function ensurePdfWorkerSrc() {
+        if (resolvedPdfWorkerUrl) return resolvedPdfWorkerUrl;
+        if (!pdfWorkerFetchPromise) {
+          pdfWorkerFetchPromise = (async () => {
+            try {
+              // From file:///android_asset/, a cross-origin CDN worker URL triggers a fake
+              // main-thread worker in Chromium WebView. A same-origin Blob worker keeps
+              // PDF parsing and rendering off the UI thread.
+              const resp = await fetch(PDFJS_WORKER_SRC);
+              if (!resp.ok) throw new Error("worker fetch failed");
+              const code = await resp.text();
+              const blob = new Blob([code], { type: "application/javascript" });
+              resolvedPdfWorkerUrl = URL.createObjectURL(blob);
+            } catch (_) {
+              resolvedPdfWorkerUrl = PDFJS_WORKER_SRC;
+            }
+            return resolvedPdfWorkerUrl;
+          })();
+        }
+        return pdfWorkerFetchPromise;
+      }
+
       const SAMPLE_ID = "foldline-01";
       const WIDE_RATIO_THRESHOLD = 1.12;
-      const PDF_PREFETCH_RADIUS = 1; // Strictly ±1 spread
+      const PDF_PREFETCH_RADIUS = 2;
+      const FAST_PREFETCH_RADIUS = 3;
       const ZOOM_LEVEL = 2.2;
 
       const isNarrowMobile = () => Math.min(window.innerWidth, window.innerHeight) < 620 || window.innerWidth < 720;
-      const getBaseDpr = () => Math.min(window.devicePixelRatio || 1, 3.0);
+      const getBaseDpr = () => Math.min(window.devicePixelRatio || 1, isNarrowMobile() ? 2.0 : 2.25);
       const getCurlDpr = () => Math.min(window.devicePixelRatio || 1, isNarrowMobile() ? 1.5 : 1.75);
-      const getPdfScaleCap = () => Math.max(window.devicePixelRatio || 1, 2.5);
+      const getPdfScaleCap = () => Math.min(window.devicePixelRatio || 1, isNarrowMobile() ? 2.0 : 2.25);
 
       function safeGet(key, fallback) {
         try {
@@ -2797,17 +2846,16 @@
         const jumpTo = (num) => {
           const idx = clamp((parseInt(num, 10) || 1) - 1, 0, total - 1);
           const targetSlot = findSlotForPage(state.slots, idx);
-          cancelCurl();
-          resetZoom(true);
-          state.slotIndex = targetSlot;
-          updateReaderBarsUI();
-          persistProgress();
           if (isWebtoonMode()) {
+            cancelCurl(false);
+            resetZoom(true);
+            state.slotIndex = targetSlot;
+            updateReaderBarsUI();
+            persistProgress(false);
             const el = webtoonZoomWrap.children[targetSlot];
             if (el) el.scrollIntoView({ behavior: "auto", block: "start" });
           } else {
-            layoutBookFrame();
-            prioritizeSlotAndPrefetch(state.slotIndex);
+            jumpToSlotInstant(targetSlot, false);
           }
         };
 
@@ -2878,7 +2926,12 @@
           syncKeepAwake();
         } else {
           flushReadingTime();
+          flushPendingSaves();
         }
+      });
+      window.addEventListener("pagehide", () => {
+        flushReadingTime();
+        flushPendingSaves();
       });
 
       /* ============================================================
@@ -3093,8 +3146,13 @@
         comic.pages.forEach(p => {
           if (p.blobUrl) {
             try { URL.revokeObjectURL(p.blobUrl); } catch (_) {}
+            p.blobUrl = null;
           }
+          p.blob = null;
+          p.file = null;
         });
+        if (comic.blobInFlight) comic.blobInFlight.clear();
+        comic.zip = null;
         if (comic.pdfDoc && typeof comic.pdfDoc.destroy === "function") {
           comic.pdfDoc.destroy().catch(() => {});
         }
@@ -3180,49 +3238,130 @@
         }
       }
 
+      function inferImageMime(name) {
+        if (/\.png$/i.test(name)) return "image/png";
+        if (/\.webp$/i.test(name)) return "image/webp";
+        return "image/jpeg";
+      }
+
+      function ensurePageBlob(comic, pageIndex) {
+        const page = comic && comic.pages ? comic.pages[pageIndex] : null;
+        if (!page) return Promise.resolve(null);
+        if (page.blob) return Promise.resolve(page.blob);
+        if (page.file) {
+          page.blob = page.file;
+          return Promise.resolve(page.blob);
+        }
+        if (!comic.zip || !page.zipName) return Promise.resolve(null);
+        if (!comic.blobInFlight) comic.blobInFlight = new Map();
+        if (comic.blobInFlight.has(pageIndex)) return comic.blobInFlight.get(pageIndex);
+
+        const p = comic.zip.files[page.zipName].async("blob").then(raw => {
+          const typed = raw.type ? raw : new Blob([raw], { type: inferImageMime(page.zipName) });
+          if (liveComics.get(comic.id) === comic) {
+            page.blob = typed;
+            if (!page.blobUrl) page.blobUrl = URL.createObjectURL(typed);
+          }
+          return typed;
+        }).finally(() => {
+          if (comic.blobInFlight) comic.blobInFlight.delete(pageIndex);
+        });
+        comic.blobInFlight.set(pageIndex, p);
+        return p;
+      }
+
+      function applyDiscoveredWidePage(comic, changedWide) {
+        if (!changedWide || !state.activeComic || state.activeComic.id !== comic.id) return;
+        if (isWebtoonMode() || curl.active || curl.animating) return;
+        rebuildSlotsPreservingPage();
+      }
+
+      async function resolvePdfDimsInBackground(comic) {
+        const pages = comic.pages;
+        const BATCH = 4;
+        let foundWide = false;
+        for (let i = 1; i < pages.length; i += BATCH) {
+          if (liveComics.get(comic.id) !== comic) return;
+          const chunk = pages.slice(i, i + BATCH).filter(p => !p.resolvedDims);
+          if (chunk.length) {
+            await Promise.all(chunk.map(async p => {
+              try {
+                const pdfPage = await comic.pdfDoc.getPage(p.pdfPageNum);
+                const vp = pdfPage.getViewport({ scale: 1 });
+                const wasWide = isWidePage(p);
+                p.width = vp.width;
+                p.height = vp.height;
+                p.resolvedDims = true;
+                if (isWidePage(p) !== wasWide) foundWide = true;
+              } catch (_) {
+                p.resolvedDims = true;
+              }
+            }));
+          }
+          await new Promise(r => setTimeout(r, 12));
+        }
+        applyDiscoveredWidePage(comic, foundWide);
+      }
+
       async function importPdf(file, resumeHistoryId) {
         if (!window.pdfjsLib) throw new Error("PDF.js failed to load. Check your connection and reload.");
-        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_SRC;
         showToast("Opening PDF...");
-        const buf = await file.arrayBuffer();
+        const [workerSrc, buf] = await Promise.all([ensurePdfWorkerSrc(), file.arrayBuffer()]);
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
         const pdfDoc = await window.pdfjsLib.getDocument({ data: buf }).promise;
         const count = pdfDoc.numPages;
 
         const firstPage = await pdfDoc.getPage(1);
         const vp1 = firstPage.getViewport({ scale: 1 });
-        const pages = [];
-        for (let i = 1; i <= count; i++) {
+        const pages = Array.from({ length: count }, (_, idx) => ({
+          index: idx,
+          width: vp1.width,
+          height: vp1.height,
+          pdfPageNum: idx + 1,
+          resolvedDims: idx === 0
+        }));
+
+        const id = resumeHistoryId || ("pdf-" + file.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") + "-" + file.size);
+        const prevEntry = state.history.find(h => h.id === id);
+        const jumpTo = clamp(
+          state.reopenTargetPage !== null ? state.reopenTargetPage : ((prevEntry && prevEntry.lastPage) || 0),
+          0,
+          Math.max(0, count - 1)
+        );
+        if (jumpTo > 0) {
           try {
-            const p = i === 1 ? firstPage : await pdfDoc.getPage(i);
-            const vp = p.getViewport({ scale: 1 });
-            pages.push({ index: i - 1, width: vp.width, height: vp.height, pdfPageNum: i });
-          } catch (_) {
-            pages.push({ index: i - 1, width: vp1.width, height: vp1.height, pdfPageNum: i });
-          }
+            const jp = await pdfDoc.getPage(jumpTo + 1);
+            const jvp = jp.getViewport({ scale: 1 });
+            pages[jumpTo].width = jvp.width;
+            pages[jumpTo].height = jvp.height;
+            pages[jumpTo].resolvedDims = true;
+          } catch (_) {}
         }
 
-        const thumbScale = Math.min(1, 260 / Math.max(1, vp1.width));
+        const thumbScale = Math.min(1, 240 / Math.max(1, vp1.width));
         const thumbVp = firstPage.getViewport({ scale: thumbScale });
         const tc = document.createElement("canvas");
         tc.width = Math.round(thumbVp.width);
         tc.height = Math.round(thumbVp.height);
-        await firstPage.render({ canvasContext: tc.getContext("2d"), viewport: thumbVp }).promise;
+        const tctx = tc.getContext("2d", { alpha: false });
+        tctx.fillStyle = "#ffffff";
+        tctx.fillRect(0, 0, tc.width, tc.height);
+        await firstPage.render({ canvasContext: tctx, viewport: thumbVp }).promise;
         const thumbUrl = makeCoverThumbFromCanvas(tc);
 
-        const id = resumeHistoryId || ("pdf-" + file.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") + "-" + file.size);
         revokeComicResources(id);
         const comic = { id, title: stripExt(file.name), format: "PDF", direction: "ltr", pdfDoc, pages };
         liveComics.set(id, comic);
-        const entry = upsertHistory(comic, thumbUrl);
+        upsertHistory(comic, thumbUrl);
         renderHomepage();
-        const jumpTo = state.reopenTargetPage !== null ? state.reopenTargetPage : (entry.lastPage || 0);
         state.reopenTargetPage = null;
         openComic(comic, jumpTo);
+        if (count > 1) resolvePdfDimsInBackground(comic);
       }
 
       async function importCbz(file, resumeHistoryId) {
         if (!window.JSZip) throw new Error("JSZip failed to load. Check your connection and reload.");
-        showToast("Unpacking CBZ...");
+        showToast("Opening CBZ...");
         const zip = await window.JSZip.loadAsync(file);
         const names = Object.keys(zip.files)
           .filter(name => !zip.files[name].dir && !name.includes("__MACOSX/") && !/(^|\/)\./.test(name) && /\.(jpe?g|png|webp)$/i.test(name))
@@ -3231,62 +3370,123 @@
 
         const id = resumeHistoryId || ("cbz-" + file.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") + "-" + file.size);
         revokeComicResources(id);
-        const pages = [];
-        for (let i = 0; i < names.length; i++) {
-          const blob = await zip.files[names[i]].async("blob");
-          pages.push({ index: i, width: 800, height: 1200, blobUrl: URL.createObjectURL(blob), resolvedDims: false, name: names[i] });
-        }
-        const firstImg = await loadImageFromUrl(pages[0].blobUrl);
-        pages[0].width = firstImg.naturalWidth;
-        pages[0].height = firstImg.naturalHeight;
-        pages[0].resolvedDims = true;
-        const thumbUrl = makeCoverThumbFromImg(firstImg);
-        await resolveImageDimsBatch(pages);
-
-        const comic = { id, title: stripExt(file.name), format: "CBZ", direction: "ltr", pages };
+        const pages = names.map((name, i) => ({
+          index: i,
+          width: 800,
+          height: 1200,
+          zipName: name,
+          blob: null,
+          blobUrl: null,
+          resolvedDims: false,
+          name
+        }));
+        const comic = { id, title: stripExt(file.name), format: "CBZ", direction: "ltr", zip, blobInFlight: new Map(), pages };
         liveComics.set(id, comic);
-        const entry = upsertHistory(comic, thumbUrl);
+
+        await ensurePageBlob(comic, 0);
+        const firstImg = await loadImageFromUrl(pages[0].blobUrl);
+        pages[0].width = firstImg.naturalWidth || 800;
+        pages[0].height = firstImg.naturalHeight || 1200;
+        pages[0].resolvedDims = true;
+        for (let i = 1; i < pages.length; i++) {
+          pages[i].width = pages[0].width;
+          pages[i].height = pages[0].height;
+        }
+        const thumbUrl = makeCoverThumbFromImg(firstImg);
+
+        const prevEntry = state.history.find(h => h.id === id);
+        const jumpTo = clamp(
+          state.reopenTargetPage !== null ? state.reopenTargetPage : ((prevEntry && prevEntry.lastPage) || 0),
+          0,
+          Math.max(0, pages.length - 1)
+        );
+        if (jumpTo > 0) {
+          try {
+            await ensurePageBlob(comic, jumpTo);
+            const jImg = await loadImageFromUrl(pages[jumpTo].blobUrl);
+            pages[jumpTo].width = jImg.naturalWidth || pages[jumpTo].width;
+            pages[jumpTo].height = jImg.naturalHeight || pages[jumpTo].height;
+            pages[jumpTo].resolvedDims = true;
+          } catch (_) {}
+        }
+
+        upsertHistory(comic, thumbUrl);
         renderHomepage();
-        const jumpTo = state.reopenTargetPage !== null ? state.reopenTargetPage : (entry.lastPage || 0);
         state.reopenTargetPage = null;
         openComic(comic, jumpTo);
       }
 
       async function importImages(files, resumeHistoryId) {
-        showToast(`Loading ${files.length} image${files.length > 1 ? "s" : ""}...`);
+        showToast(`Opening ${files.length} image${files.length > 1 ? "s" : ""}...`);
         const baseName = files.length === 1 ? stripExt(files[0].name) : stripExt(files[0].name) + ` (+${files.length - 1})`;
         const id = resumeHistoryId || ("img-" + files.map(f => f.name + f.size).join("|").slice(0, 48).replace(/[^a-zA-Z0-9]+/g, "-"));
         revokeComicResources(id);
         const pages = files.map((f, i) => ({
-          index: i, width: 800, height: 1200, blobUrl: URL.createObjectURL(f), resolvedDims: false, name: f.name
+          index: i,
+          width: 800,
+          height: 1200,
+          file: f,
+          blob: f,
+          blobUrl: URL.createObjectURL(f),
+          resolvedDims: false,
+          name: f.name
         }));
         const firstImg = await loadImageFromUrl(pages[0].blobUrl);
-        pages[0].width = firstImg.naturalWidth;
-        pages[0].height = firstImg.naturalHeight;
+        pages[0].width = firstImg.naturalWidth || 800;
+        pages[0].height = firstImg.naturalHeight || 1200;
         pages[0].resolvedDims = true;
+        for (let i = 1; i < pages.length; i++) {
+          pages[i].width = pages[0].width;
+          pages[i].height = pages[0].height;
+        }
         const thumbUrl = makeCoverThumbFromImg(firstImg);
-        await resolveImageDimsBatch(pages);
+
+        const prevEntry = state.history.find(h => h.id === id);
+        const jumpTo = clamp(
+          state.reopenTargetPage !== null ? state.reopenTargetPage : ((prevEntry && prevEntry.lastPage) || 0),
+          0,
+          Math.max(0, pages.length - 1)
+        );
+        if (jumpTo > 0) {
+          try {
+            const jImg = await loadImageFromUrl(pages[jumpTo].blobUrl);
+            pages[jumpTo].width = jImg.naturalWidth || pages[jumpTo].width;
+            pages[jumpTo].height = jImg.naturalHeight || pages[jumpTo].height;
+            pages[jumpTo].resolvedDims = true;
+          } catch (_) {}
+        }
 
         const comic = { id, title: baseName, format: "Images", direction: "ltr", pages };
         liveComics.set(id, comic);
-        const entry = upsertHistory(comic, thumbUrl);
+        upsertHistory(comic, thumbUrl);
         renderHomepage();
-        const jumpTo = state.reopenTargetPage !== null ? state.reopenTargetPage : (entry.lastPage || 0);
         state.reopenTargetPage = null;
         openComic(comic, jumpTo);
+        if (pages.length > 1) resolveImageDimsBatch(comic);
       }
 
-      async function resolveImageDimsBatch(pages) {
-        for (let i = 0; i < pages.length; i++) {
-          const p = pages[i];
-          if (p.resolvedDims || !p.blobUrl) continue;
-          try {
-            const img = await loadImageFromUrl(p.blobUrl);
-            p.width = img.naturalWidth || 800;
-            p.height = img.naturalHeight || 1200;
-          } catch (_) {}
-          p.resolvedDims = true;
+      async function resolveImageDimsBatch(comic) {
+        const pages = comic.pages;
+        const BATCH = 4;
+        let foundWide = false;
+        for (let i = 1; i < pages.length; i += BATCH) {
+          if (liveComics.get(comic.id) !== comic) return;
+          const chunk = pages.slice(i, i + BATCH).filter(p => !p.resolvedDims && p.blobUrl);
+          if (chunk.length) {
+            await Promise.all(chunk.map(async p => {
+              try {
+                const wasWide = isWidePage(p);
+                const img = await loadImageFromUrl(p.blobUrl);
+                p.width = img.naturalWidth || p.width;
+                p.height = img.naturalHeight || p.height;
+                if (isWidePage(p) !== wasWide) foundWide = true;
+              } catch (_) {}
+              p.resolvedDims = true;
+            }));
+          }
+          await new Promise(r => setTimeout(r, 12));
         }
+        applyDiscoveredWidePage(comic, foundWide);
       }
 
       function getSampleComicObject() {
@@ -3437,35 +3637,45 @@
       }
 
       /* ============================================================
-         7. PAGE CACHE, ACTIVE renderTask.cancel() & ±1 SERIALIZED QUEUE
+         7. BYTE-BUDGETED PAGE CACHE, CANCEL & DIRECTION-AWARE QUEUE
       ============================================================ */
-      const decodedCache = new Map();      // comicId:pageIndex -> { canvas, w, h, usedAt }
+      const decodedCache = new Map();      // comicId:pageIndex -> { canvas, w, h, bytes, usedAt }
       const inFlightRenders = new Map();   // comicId:pageIndex -> Promise
       const activeRenderTasks = new Map(); // comicId:pageIndex -> PDF.js renderTask
-      const MAX_CACHE_ENTRIES = 10;
+      const MAX_CACHE_ENTRIES = 16;
+      const MAX_CACHE_BYTES = 72 * 1024 * 1024;
+      let totalCacheBytes = 0;
+      let lastTurnDir = 1;
 
       function cacheKey(comicId, pageIndex) { return `${comicId}:${pageIndex}`; }
 
+      function deleteCacheEntry(k) {
+        const entry = decodedCache.get(k);
+        if (!entry) return;
+        totalCacheBytes = Math.max(0, totalCacheBytes - (entry.bytes || 0));
+        decodedCache.delete(k);
+      }
+
       function clearCacheForComic(comicId) {
         const prefix = comicId + ":";
-        for (const k of decodedCache.keys()) {
-          if (k.startsWith(prefix)) decodedCache.delete(k);
+        for (const k of Array.from(decodedCache.keys())) {
+          if (k.startsWith(prefix)) deleteCacheEntry(k);
         }
         clearCropCacheForComic(comicId);
       }
 
       function trimCache(keepKeys = new Set()) {
-        if (decodedCache.size <= MAX_CACHE_ENTRIES) return;
+        if (decodedCache.size <= MAX_CACHE_ENTRIES && totalCacheBytes <= MAX_CACHE_BYTES) return;
         const entries = Array.from(decodedCache.entries())
           .filter(([k]) => !keepKeys.has(k))
           .sort((a, b) => a[1].usedAt - b[1].usedAt);
-        while (decodedCache.size > MAX_CACHE_ENTRIES && entries.length) {
+        while ((decodedCache.size > MAX_CACHE_ENTRIES || totalCacheBytes > MAX_CACHE_BYTES) && entries.length) {
           const [k] = entries.shift();
-          decodedCache.delete(k);
+          deleteCacheEntry(k);
         }
       }
 
-      // Cancel any in-flight PDF.js renderTask NOT in keepKeys immediately
+      // Cancel any in-flight PDF.js renderTask and invalidate stale in-flight jobs outside keepKeys
       function cancelStalePdfRenders(keepKeys, onlyComicId = null) {
         for (const [key, task] of activeRenderTasks.entries()) {
           if (onlyComicId && !key.startsWith(onlyComicId + ":")) continue;
@@ -3474,6 +3684,11 @@
             if (task && typeof task.cancel === "function") task.cancel();
           } catch (_) {}
           activeRenderTasks.delete(key);
+          inFlightRenders.delete(key);
+        }
+        for (const key of Array.from(inFlightRenders.keys())) {
+          if (onlyComicId && !key.startsWith(onlyComicId + ":")) continue;
+          if (keepKeys.has(key)) continue;
           inFlightRenders.delete(key);
         }
       }
@@ -3542,10 +3757,11 @@
       }
 
       function getTargetPageRasterSize(page) {
-        const maxH = Math.round(Math.min(2400, Math.max(window.innerHeight, window.innerWidth) * getBaseDpr() * 1.15));
+        const capH = isNarrowMobile() ? 1600 : 1920;
+        const maxH = Math.round(Math.min(capH, Math.max(window.innerHeight, window.innerWidth) * getBaseDpr()));
         const aspect = page.width / Math.max(1, page.height);
-        const h = Math.max(1200, maxH);
-        const w = Math.max(800, Math.round(h * aspect));
+        const h = Math.max(960, maxH);
+        const w = Math.max(640, Math.round(h * aspect));
         return { w, h };
       }
 
@@ -3575,7 +3791,8 @@
             const url = URL.createObjectURL(blob);
             try {
               const img = await loadImageFromUrl(url);
-              canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+              if (inFlightRenders.get(key) !== promise) return null;
+              canvas.getContext("2d", { alpha: false }).drawImage(img, 0, 0, w, h);
             } finally {
               URL.revokeObjectURL(url);
             }
@@ -3583,15 +3800,24 @@
             const pdfPage = await comic.pdfDoc.getPage(page.pdfPageNum);
             if (inFlightRenders.get(key) !== promise) return null; // Cancelled while fetching page
             const vp1 = pdfPage.getViewport({ scale: 1 });
+            if (!page.resolvedDims) {
+              page.width = vp1.width;
+              page.height = vp1.height;
+              page.resolvedDims = true;
+            }
+            const narrow = isNarrowMobile();
             const isDualNow = getEffectiveDual();
-            const refSpan = isRotatedDual() ? window.innerHeight * 0.5 : (isDualNow ? window.innerWidth * 0.5 : Math.min(window.innerWidth, 860));
-            const minCrispW = isDualNow ? 1150 : 1450;
-            const desiredW = clamp(Math.round(refSpan * getPdfScaleCap() * 1.15), minCrispW, 2400);
-            const scale = clamp(desiredW / Math.max(1, vp1.width), 1.25, 3.4);
+            const refSpan = isRotatedDual()
+              ? window.innerHeight * 0.5
+              : (isDualNow ? window.innerWidth * 0.5 : Math.min(window.innerWidth, 820));
+            const minCrispW = isDualNow ? (narrow ? 720 : 880) : (narrow ? 900 : 1100);
+            const maxCrispW = isDualNow ? (narrow ? 1280 : 1440) : (narrow ? 1600 : 1920);
+            const desiredW = clamp(Math.round(refSpan * getPdfScaleCap()), minCrispW, maxCrispW);
+            const scale = clamp(desiredW / Math.max(1, vp1.width), 0.75, 2.5);
             const vp = pdfPage.getViewport({ scale });
-            canvas.width = Math.round(vp.width);
-            canvas.height = Math.round(vp.height);
-            const ctx = canvas.getContext("2d");
+            canvas.width = Math.max(1, Math.round(vp.width));
+            canvas.height = Math.max(1, Math.round(vp.height));
+            const ctx = canvas.getContext("2d", { alpha: false });
             ctx.fillStyle = "#ffffff";
             ctx.fillRect(0, 0, canvas.width, canvas.height);
             const task = pdfPage.render({ canvasContext: ctx, viewport: vp });
@@ -3604,23 +3830,61 @@
             } finally {
               if (activeRenderTasks.get(key) === task) activeRenderTasks.delete(key);
             }
-          } else if (page.blobUrl) {
-            const img = await loadImageFromUrl(page.blobUrl);
-            page.width = img.naturalWidth || page.width;
-            page.height = img.naturalHeight || page.height;
-            const maxDim = 2800;
-            const s = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
-            canvas.width = Math.max(1, Math.round(img.naturalWidth * s));
-            canvas.height = Math.max(1, Math.round(img.naturalHeight * s));
-            const ictx = canvas.getContext("2d");
-            ictx.imageSmoothingEnabled = true;
-            ictx.imageSmoothingQuality = "high";
-            ictx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          } else if (page.blob || page.file || page.zipName || page.blobUrl) {
+            const maxDim = isNarrowMobile() ? 1800 : 2200;
+            const blob = page.blob || page.file || (page.zipName ? await ensurePageBlob(comic, pageIndex) : null);
+            if (inFlightRenders.get(key) !== promise) return null;
+
+            let decodedWithBitmap = false;
+            if (blob && typeof createImageBitmap === "function") {
+              let bmp = null;
+              try {
+                bmp = await createImageBitmap(blob);
+                if (inFlightRenders.get(key) !== promise) return null;
+                page.width = bmp.width || page.width;
+                page.height = bmp.height || page.height;
+                page.resolvedDims = true;
+                const s = Math.min(1, maxDim / Math.max(1, bmp.width, bmp.height));
+                canvas.width = Math.max(1, Math.round(bmp.width * s));
+                canvas.height = Math.max(1, Math.round(bmp.height * s));
+                const ictx = canvas.getContext("2d", { alpha: false });
+                ictx.imageSmoothingEnabled = true;
+                ictx.imageSmoothingQuality = "medium";
+                ictx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+                decodedWithBitmap = true;
+              } catch (_) {
+                decodedWithBitmap = false;
+              } finally {
+                if (bmp && typeof bmp.close === "function") bmp.close();
+              }
+            }
+
+            if (!decodedWithBitmap) {
+              if (!page.blobUrl && blob) page.blobUrl = URL.createObjectURL(blob);
+              if (!page.blobUrl) return null;
+              const img = await loadImageFromUrl(page.blobUrl);
+              if (inFlightRenders.get(key) !== promise) return null;
+              page.width = img.naturalWidth || page.width;
+              page.height = img.naturalHeight || page.height;
+              page.resolvedDims = true;
+              const s = Math.min(1, maxDim / Math.max(1, img.naturalWidth, img.naturalHeight));
+              canvas.width = Math.max(1, Math.round(img.naturalWidth * s));
+              canvas.height = Math.max(1, Math.round(img.naturalHeight * s));
+              const ictx = canvas.getContext("2d", { alpha: false });
+              ictx.imageSmoothingEnabled = true;
+              ictx.imageSmoothingQuality = "medium";
+              ictx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            }
           }
 
           if (inFlightRenders.get(key) !== promise) return null; // Stale result discarded
-          decodedCache.set(key, { canvas, w: canvas.width, h: canvas.height, usedAt: performance.now() });
-          const vis = new Set(getSlotPageIndices(state.slots[state.slotIndex]).map(i => cacheKey(comic.id, i)));
+          const bytes = canvas.width * canvas.height * 4;
+          const prevEntry = decodedCache.get(key);
+          if (prevEntry) totalCacheBytes = Math.max(0, totalCacheBytes - (prevEntry.bytes || 0));
+          decodedCache.set(key, { canvas, w: canvas.width, h: canvas.height, bytes, usedAt: performance.now() });
+          totalCacheBytes += bytes;
+          const curSlot = state.activeComic && state.activeComic.id === comic.id ? state.slots[state.slotIndex] : null;
+          const vis = new Set(curSlot ? getSlotPageIndices(curSlot).map(i => cacheKey(comic.id, i)) : []);
           trimCache(vis);
           return canvas;
         })().finally(() => {
@@ -3631,9 +3895,10 @@
         return promise;
       }
 
-      // Serialized ±1 spread pre-render queue (pauses immediately during drag/curl)
+      // Direction-aware serialized pre-render queue (pauses immediately during drag/curl)
       const prefetchQueue = [];
       let prefetchRunning = false;
+      let prefetchDirty = false;
       let loadEpoch = 0;
 
       function prioritizeSlotAndPrefetch(slotIdx) {
@@ -3644,7 +3909,7 @@
         const visibleIndices = getSlotPageIndices(curSlot);
         const keepKeys = new Set(visibleIndices.map(pi => cacheKey(comic.id, pi)));
 
-        // 1. Cancel any stale PDF.js renderTasks outside the visible spread
+        // 1. Cancel stale renderTasks and invalidate out-of-view fetches immediately
         cancelStalePdfRenders(keepKeys, comic.id);
         prefetchQueue.length = 0;
 
@@ -3658,13 +3923,19 @@
           return;
         }
 
-        Promise.all(missing.map(pi => renderPageToCanvas(comic, pi).catch(() => null))).then(() => {
+        // Paint each page as soon as it finishes rather than blocking on the slowest page in Dual mode
+        const jobs = missing.map(pi =>
+          renderPageToCanvas(comic, pi).then(canvas => {
+            if (!canvas || epoch !== loadEpoch || !state.activeComic || state.activeComic.id !== comic.id) return;
+            if (!curl.active && !curl.animating) {
+              drawBaseSpread(state.slotIndex);
+              updateLoadingIndicators(state.slotIndex);
+              updateBlurredBackground(state.slotIndex);
+            }
+          }).catch(() => null)
+        );
+        Promise.all(jobs).then(() => {
           if (epoch !== loadEpoch || !state.activeComic || state.activeComic.id !== comic.id) return;
-          if (!curl.active && !curl.animating) {
-            drawBaseSpread(state.slotIndex);
-            updateLoadingIndicators(state.slotIndex);
-            updateBlurredBackground(state.slotIndex);
-          }
           enqueueNeighbors(state.slotIndex);
         });
       }
@@ -3672,12 +3943,19 @@
       function enqueueNeighbors(slotIdx) {
         if (!state.activeComic || !state.slots.length) return;
         const comic = state.activeComic;
+        const radius = comic.pdfDoc ? PDF_PREFETCH_RADIUS : FAST_PREFETCH_RADIUS;
+        const dir = lastTurnDir < 0 ? -1 : 1;
         const wanted = [];
-        for (let d = 1; d <= PDF_PREFETCH_RADIUS; d++) {
-          [slotIdx + d, slotIdx - d].forEach(idx => {
-            if (idx < 0 || idx >= state.slots.length) return;
-            getSlotPageIndices(state.slots[idx]).forEach(pi => wanted.push(pi));
-          });
+        // Prioritize upcoming pages in the active reading direction first
+        for (let d = 1; d <= radius; d++) {
+          const fwdIdx = slotIdx + d * dir;
+          if (fwdIdx >= 0 && fwdIdx < state.slots.length) {
+            getSlotPageIndices(state.slots[fwdIdx]).forEach(pi => wanted.push(pi));
+          }
+        }
+        const backIdx = slotIdx - dir;
+        if (backIdx >= 0 && backIdx < state.slots.length) {
+          getSlotPageIndices(state.slots[backIdx]).forEach(pi => wanted.push(pi));
         }
         prefetchQueue.length = 0;
         [...new Set(wanted)].forEach(pi => {
@@ -3685,21 +3963,28 @@
             prefetchQueue.push({ comicId: comic.id, pageIndex: pi });
           }
         });
+        prefetchDirty = true;
         pumpPrefetchQueue();
       }
 
       async function pumpPrefetchQueue() {
-        if (prefetchRunning) return;
+        if (prefetchRunning) {
+          prefetchDirty = true;
+          return;
+        }
         if (curl.active || curl.animating) return; // Pauses immediately during drag/curl!
         prefetchRunning = true;
         try {
-          while (prefetchQueue.length > 0) {
-            if (curl.active || curl.animating || !state.activeComic) break;
-            const job = prefetchQueue.shift();
-            if (!state.activeComic || job.comicId !== state.activeComic.id) continue;
-            if (decodedCache.has(cacheKey(job.comicId, job.pageIndex))) continue;
-            await renderPageToCanvas(state.activeComic, job.pageIndex);
-          }
+          do {
+            prefetchDirty = false;
+            while (prefetchQueue.length > 0) {
+              if (curl.active || curl.animating || !state.activeComic) return;
+              const job = prefetchQueue.shift();
+              if (!state.activeComic || job.comicId !== state.activeComic.id) continue;
+              if (decodedCache.has(cacheKey(job.comicId, job.pageIndex))) continue;
+              await renderPageToCanvas(state.activeComic, job.pageIndex);
+            }
+          } while (prefetchDirty && prefetchQueue.length > 0 && !curl.active && !curl.animating);
         } catch (_) {
         } finally {
           prefetchRunning = false;
@@ -3993,7 +4278,7 @@
         const sr = getSourceRectForRef(ref, src);
         const r = getSlotContentRect(ref, dx, dy, dw, dh, sr);
         ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = "high";
+        ctx.imageSmoothingQuality = "medium";
         ctx.drawImage(src, sr.sx, sr.sy, sr.sw, sr.sh, r.x, r.y, r.w, r.h);
       }
 
@@ -4399,7 +4684,9 @@
       }
 
       function commitTurnZeroFlash(newSlotIndex) {
+        const prevSlot = state.slotIndex;
         state.slotIndex = clamp(newSlotIndex, 0, state.slots.length - 1);
+        if (state.slotIndex !== prevSlot) lastTurnDir = state.slotIndex > prevSlot ? 1 : -1;
         const expectedRatio = metrics.isDual ? getCurrentAspect() * 2 : getCurrentAspect();
         const currentRatio = metrics.frameW / Math.max(1, metrics.frameH);
         if (Math.abs(expectedRatio - currentRatio) > 0.04) {
@@ -4418,12 +4705,12 @@
         curl.velX = 0;
         curl.velY = 0;
 
-        persistProgress();
+        persistProgress(true);
         updateReaderBarsUI();
         prioritizeSlotAndPrefetch(state.slotIndex);
       }
 
-      function cancelCurl() {
+      function cancelCurl(resumePrefetch = true) {
         if (curl.rafId) { cancelAnimationFrame(curl.rafId); curl.rafId = 0; }
         curlCtx.save();
         curlCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -4434,7 +4721,34 @@
         curl.commitTarget = false;
         curl.velX = 0;
         curl.velY = 0;
-        pumpPrefetchQueue();
+        if (resumePrefetch) pumpPrefetchQueue();
+      }
+
+      function jumpToSlotInstant(newSlotIndex, deferSave = false) {
+        if (!state.activeComic || !state.slots.length) return false;
+        const prevSlot = state.slotIndex;
+        const dest = clamp(newSlotIndex, 0, state.slots.length - 1);
+        const changed = dest !== prevSlot;
+        if (!changed && !curl.active && !curl.animating) return false;
+        if (changed) lastTurnDir = dest > prevSlot ? 1 : -1;
+
+        cancelCurl(false);
+        resetZoom(true);
+        state.slotIndex = dest;
+
+        if (!isWebtoonMode()) {
+          const expectedRatio = metrics.isDual ? getCurrentAspect() * 2 : getCurrentAspect();
+          const currentRatio = metrics.frameW / Math.max(1, metrics.frameH);
+          if (Math.abs(expectedRatio - currentRatio) > 0.04) {
+            layoutBookFrame();
+          } else {
+            drawBaseSpread(state.slotIndex);
+          }
+          prioritizeSlotAndPrefetch(state.slotIndex);
+        }
+        updateReaderBarsUI();
+        persistProgress(deferSave);
+        return changed;
       }
 
       function getRestTipX(turnSide) {
@@ -4509,6 +4823,7 @@
         if (!state.activeComic) return false;
         const dest = state.slotIndex + delta;
         if (dest < 0 || dest >= state.slots.length) return false;
+        lastTurnDir = delta >= 0 ? 1 : -1;
         if (metrics.isDual) {
           curl.turnSide = state.direction === "rtl" ? (delta > 0 ? "left" : "right") : (delta > 0 ? "right" : "left");
         } else {
@@ -4564,7 +4879,34 @@
         startSpringLoop();
       }
 
-      function persistProgress() {
+      let persistTimer = 0;
+      let historyDirty = false;
+      let statsDirty = false;
+
+      function flushPendingSaves() {
+        if (persistTimer) {
+          clearTimeout(persistTimer);
+          persistTimer = 0;
+        }
+        if (statsDirty) {
+          statsDirty = false;
+          saveStats();
+        }
+        if (historyDirty) {
+          historyDirty = false;
+          saveHistory();
+        }
+      }
+
+      function schedulePersistWrites() {
+        if (persistTimer) clearTimeout(persistTimer);
+        persistTimer = setTimeout(() => {
+          persistTimer = 0;
+          flushPendingSaves();
+        }, 300);
+      }
+
+      function persistProgress(deferSave = false) {
         if (!state.activeComic) return;
         const pi = slotPrimaryPageIndex(state.slots[state.slotIndex]);
         const entry = state.history.find(h => h.id === state.activeComic.id);
@@ -4572,13 +4914,15 @@
           if (entry.lastPage !== pi) {
             state.stats.pagesRead = (state.stats.pagesRead || 0) + 1;
             touchReadingStreak();
-            saveStats();
+            statsDirty = true;
           }
           entry.openedOnce = true;
           entry.lastPage = pi;
           entry.lastReadAt = Date.now();
           entry.direction = state.direction;
-          saveHistory();
+          historyDirty = true;
+          if (deferSave) schedulePersistWrites();
+          else flushPendingSaves();
         }
         updateReaderBookmarkUI();
       }
@@ -4896,39 +5240,104 @@
       let webtoonLastTap = { ts: 0, x: 0, y: 0 };
       let webtoonTapTimer = 0;
 
+      const MAX_WEBTOON_CONCURRENT = 2;
+      let webtoonActiveJobs = 0;
+      const webtoonPendingSlots = new Map(); // pageIndex -> slotEl
+
       function teardownWebtoon() {
         if (webtoonObserver) { webtoonObserver.disconnect(); webtoonObserver = null; }
+        webtoonPendingSlots.clear();
+        webtoonActiveJobs = 0;
         webtoonZoomWrap.innerHTML = "";
         webtoonZoomScale = 1;
         webtoonZoomWrap.style.transform = "none";
       }
 
+      function enqueueWebtoonSlot(slotEl, pageIndex) {
+        if (!state.activeComic || slotEl.dataset.rendered === "1" || slotEl.dataset.rendered === "loading") return;
+        webtoonPendingSlots.set(pageIndex, slotEl);
+        pumpWebtoonQueue();
+      }
+
+      function pumpWebtoonQueue() {
+        if (!state.activeComic || !isWebtoonMode()) {
+          webtoonPendingSlots.clear();
+          return;
+        }
+        while (webtoonActiveJobs < MAX_WEBTOON_CONCURRENT && webtoonPendingSlots.size > 0) {
+          // Pick the pending page closest to the current viewport slot
+          const anchor = state.slotIndex;
+          let bestPi = -1;
+          let bestDist = Infinity;
+          for (const pi of webtoonPendingSlots.keys()) {
+            const d = Math.abs(pi - anchor);
+            if (d < bestDist) {
+              bestDist = d;
+              bestPi = pi;
+            }
+          }
+          if (bestPi < 0) break;
+          const slotEl = webtoonPendingSlots.get(bestPi);
+          webtoonPendingSlots.delete(bestPi);
+          if (!slotEl || !slotEl.isConnected || slotEl.dataset.rendered === "1") continue;
+          renderWebtoonPageSlot(slotEl, bestPi);
+        }
+      }
+
+      function releaseFarWebtoonCanvases(centerIdx) {
+        const comic = state.activeComic;
+        if (!comic || comic.pages.length <= 24) return;
+        const children = webtoonZoomWrap.children;
+        const KEEP_RADIUS = 7;
+        for (let i = 0; i < children.length; i++) {
+          if (Math.abs(i - centerIdx) <= KEEP_RADIUS) continue;
+          const slot = children[i];
+          if (slot.dataset.rendered === "1") {
+            const c = slot.querySelector("canvas");
+            if (c) { c.width = 0; c.height = 0; }
+            slot.dataset.rendered = "0";
+            slot.classList.add("loading");
+          }
+          webtoonPendingSlots.delete(i);
+        }
+      }
+
       function renderWebtoonPageSlot(slotEl, pageIndex) {
         if (!state.activeComic) return;
         const comic = state.activeComic;
-        if (slotEl.dataset.rendered === "1") return;
+        if (slotEl.dataset.rendered === "1" || slotEl.dataset.rendered === "loading") return;
         slotEl.dataset.rendered = "loading";
+        webtoonActiveJobs += 1;
         renderPageToCanvas(comic, pageIndex).then(srcCanvas => {
-          if (!srcCanvas || !state.activeComic || state.activeComic.id !== comic.id || !isWebtoonMode()) return;
+          if (!srcCanvas || !state.activeComic || state.activeComic.id !== comic.id || !isWebtoonMode() || !slotEl.isConnected) {
+            if (slotEl.dataset.rendered === "loading") slotEl.dataset.rendered = "0";
+            return;
+          }
           const sr = getSourceRectForRef({ pageIndex, half: "full" }, srcCanvas);
           const dispW = Math.min(window.innerWidth, 820);
           const dpr = getBaseDpr();
-          const outW = Math.round(dispW * dpr);
+          const outW = Math.max(1, Math.round(dispW * dpr));
           const outH = Math.max(1, Math.round(outW * (sr.sh / Math.max(1, sr.sw))));
 
           const c = slotEl.querySelector("canvas");
-          if (!c) return;
+          if (!c) {
+            slotEl.dataset.rendered = "0";
+            return;
+          }
           c.width = outW;
           c.height = outH;
           const ctx = c.getContext("2d", { alpha: false });
           ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = "high";
+          ctx.imageSmoothingQuality = "medium";
           ctx.drawImage(srcCanvas, sr.sx, sr.sy, sr.sw, sr.sh, 0, 0, outW, outH);
           slotEl.style.aspectRatio = `${sr.sw} / ${sr.sh}`;
           slotEl.classList.remove("loading");
           slotEl.dataset.rendered = "1";
         }).catch(() => {
-          slotEl.dataset.rendered = "0";
+          if (slotEl.dataset.rendered === "loading") slotEl.dataset.rendered = "0";
+        }).finally(() => {
+          webtoonActiveJobs = Math.max(0, webtoonActiveJobs - 1);
+          pumpWebtoonQueue();
         });
       }
 
@@ -4945,24 +5354,30 @@
           slot.style.aspectRatio = `${p.width || 800} / ${p.height || 1200}`;
           const c = document.createElement("canvas");
           slot.appendChild(c);
+          const tex = document.createElement("div");
+          tex.className = "webtoon-paper-tex";
+          tex.setAttribute("aria-hidden", "true");
+          slot.appendChild(tex);
           frag.appendChild(slot);
         });
         webtoonZoomWrap.appendChild(frag);
 
         webtoonObserver = new IntersectionObserver(entries => {
           entries.forEach(entry => {
-            if (entry.isIntersecting) {
-              const pi = parseInt(entry.target.dataset.pageIndex, 10);
-              if (!Number.isNaN(pi)) renderWebtoonPageSlot(entry.target, pi);
-            }
+            const pi = parseInt(entry.target.dataset.pageIndex, 10);
+            if (Number.isNaN(pi)) return;
+            if (entry.isIntersecting) enqueueWebtoonSlot(entry.target, pi);
+            else webtoonPendingSlots.delete(pi);
           });
-        }, { root: webtoonScroller, rootMargin: "900px 0px" });
+        }, { root: webtoonScroller, rootMargin: "1400px 0px" });
 
         Array.from(webtoonZoomWrap.children).forEach(el => webtoonObserver.observe(el));
 
         requestAnimationFrame(() => {
-          const target = webtoonZoomWrap.children[clamp(jumpToPageIndex, 0, comic.pages.length - 1)];
+          const clampedIdx = clamp(jumpToPageIndex, 0, comic.pages.length - 1);
+          const target = webtoonZoomWrap.children[clampedIdx];
           if (target) target.scrollIntoView({ behavior: "auto", block: "start" });
+          if (target) enqueueWebtoonSlot(target, clampedIdx);
           updateWebtoonProgressFromScroll();
         });
       }
@@ -4970,17 +5385,24 @@
       function updateWebtoonProgressFromScroll() {
         if (!state.activeComic || !isWebtoonMode()) return;
         const children = webtoonZoomWrap.children;
-        if (!children.length) return;
+        const n = children.length;
+        if (!n) return;
         const midY = webtoonScroller.scrollTop + webtoonScroller.clientHeight * 0.35;
-        let currentIdx = 0;
-        for (let i = 0; i < children.length; i++) {
-          if (children[i].offsetTop <= midY) currentIdx = i;
-          else break;
+        let lo = 0, hi = n - 1, currentIdx = 0;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (children[mid].offsetTop <= midY) {
+            currentIdx = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
         }
         if (currentIdx !== state.slotIndex) {
           state.slotIndex = clamp(currentIdx, 0, state.slots.length - 1);
           updateReaderBarsUI();
-          persistProgress();
+          persistProgress(true);
+          releaseFarWebtoonCanvases(state.slotIndex);
         }
       }
 
@@ -5019,11 +5441,13 @@
           if (!state.activeComic || state.settingsOpen) return;
           if (isWebtoonMode()) {
             const step = Math.round(webtoonScroller.clientHeight * 0.82) * (delta > 0 ? 1 : -1);
-            webtoonScroller.scrollBy({ top: step, behavior: "smooth" });
+            webtoonScroller.scrollBy({ top: step, behavior: "auto" });
             triggerHaptic("light");
             return;
           }
-          triggerAnimatedTurn(delta);
+          if (jumpToSlotInstant(state.slotIndex + delta, true)) {
+            triggerHaptic("light");
+          }
         }
       };
 
@@ -5274,19 +5698,38 @@
       function applySettingsVisuals() {
         const tex = document.getElementById("paperTextureOverlay");
         if (state.settings.paperTexture) {
-          if (!paperNoiseReady) { tex.style.backgroundImage = `url(${buildPaperNoiseDataUri()})`; paperNoiseReady = true; }
+          if (!paperNoiseReady) {
+            const texUrl = `url(${buildPaperNoiseDataUri()})`;
+            tex.style.backgroundImage = texUrl;
+            webtoonZoomWrap.style.setProperty("--paper-tex-image", texUrl);
+            paperNoiseReady = true;
+          }
           tex.style.opacity = "0.28";
+          webtoonZoomWrap.style.setProperty("--paper-tex-opacity", "0.28");
+          webtoonZoomWrap.classList.add("has-paper-tex");
         } else {
           tex.style.opacity = "0";
+          webtoonZoomWrap.style.setProperty("--paper-tex-opacity", "0");
+          webtoonZoomWrap.classList.remove("has-paper-tex");
         }
 
         const w = clamp(state.settings.warmth || 0, 0, 100);
-        document.getElementById("warmthOverlay").style.backgroundColor = `rgba(255, 148, 42, ${(w / 100 * 0.24).toFixed(3)})`;
+        const warmthColor = `rgba(255, 148, 42, ${(w / 100 * 0.24).toFixed(3)})`;
+        const warmthEl = document.getElementById("warmthOverlay");
+        warmthEl.style.backgroundColor = warmthColor;
+        warmthEl.classList.toggle("hidden", w <= 0);
+        webtoonZoomWrap.style.setProperty("--page-warmth-color", warmthColor);
+        webtoonZoomWrap.classList.toggle("has-warmth", w > 0);
         document.getElementById("warmthSlider").value = String(w);
         document.getElementById("warmthVal").textContent = w + "%";
 
         const b = clamp(state.settings.brightness ?? 100, 30, 100);
-        document.getElementById("dimmerOverlay").style.backgroundColor = `rgba(0, 0, 0, ${((100 - b) / 100).toFixed(3)})`;
+        const dimmerColor = `rgba(0, 0, 0, ${((100 - b) / 100).toFixed(3)})`;
+        const dimmerEl = document.getElementById("dimmerOverlay");
+        dimmerEl.style.backgroundColor = dimmerColor;
+        dimmerEl.classList.toggle("hidden", b >= 100);
+        webtoonZoomWrap.style.setProperty("--page-dimmer-color", dimmerColor);
+        webtoonZoomWrap.classList.toggle("has-dimmer", b < 100);
         document.getElementById("brightnessSlider").value = String(b);
         document.getElementById("brightnessVal").textContent = b + "%";
 
@@ -5420,26 +5863,36 @@
       document.getElementById("settingsBackdrop").addEventListener("click", () => setSettingsOpen(false));
 
       let scrubRaf = 0;
-      document.getElementById("pageScrubber").addEventListener("input", e => {
+      const pageScrubberEl = document.getElementById("pageScrubber");
+      pageScrubberEl.addEventListener("input", e => {
         if (!state.activeComic) return;
         const target = parseInt(e.target.value, 10);
         if (Number.isNaN(target)) return;
-        cancelCurl();
+        const clamped = clamp(target, 0, state.slots.length - 1);
+        if (clamped !== state.slotIndex) lastTurnDir = clamped > state.slotIndex ? 1 : -1;
+        cancelCurl(false);
         resetZoom(true);
-        state.slotIndex = clamp(target, 0, state.slots.length - 1);
+        state.slotIndex = clamped;
         updateReaderBarsUI();
-        persistProgress();
+        persistProgress(true);
         if (scrubRaf) cancelAnimationFrame(scrubRaf);
         scrubRaf = requestAnimationFrame(() => {
           scrubRaf = 0;
+          if (!state.activeComic) return;
           if (isWebtoonMode()) {
             const el = webtoonZoomWrap.children[state.slotIndex];
             if (el) el.scrollIntoView({ behavior: "auto", block: "start" });
           } else {
-            layoutBookFrame();
+            const expectedRatio = metrics.isDual ? getCurrentAspect() * 2 : getCurrentAspect();
+            const currentRatio = metrics.frameW / Math.max(1, metrics.frameH);
+            if (Math.abs(expectedRatio - currentRatio) > 0.04) layoutBookFrame();
+            else drawBaseSpread(state.slotIndex);
             prioritizeSlotAndPrefetch(state.slotIndex);
           }
         });
+      });
+      pageScrubberEl.addEventListener("change", () => {
+        if (state.activeComic) persistProgress(false);
       });
 
       document.getElementById("layoutToggleBtn").addEventListener("click", () => {

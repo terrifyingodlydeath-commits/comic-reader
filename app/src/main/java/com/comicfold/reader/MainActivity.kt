@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -12,6 +13,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -20,6 +22,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
@@ -67,6 +70,8 @@ class MainActivity : ComponentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.BLACK),
@@ -151,13 +156,36 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
+        // Android WebView ignores padding set directly on itself for HTML viewport layout.
+        // Wrap it in a FrameLayout padded by system bars, display cutouts, and IME insets,
+        // and consume the insets so WebView does not apply double safe-area padding.
+        val rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
         }
 
-        setContentView(webView)
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            v.setPadding(
+                bars.left,
+                bars.top,
+                bars.right,
+                maxOf(bars.bottom, ime.bottom)
+            )
+            WindowInsetsCompat.CONSUMED
+        }
+
+        setContentView(rootContainer)
+        ViewCompat.requestApplyInsets(rootContainer)
         webView.loadUrl("file:///android_asset/foldcomic.html")
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -165,8 +193,18 @@ class MainActivity : ComponentActivity() {
                 webView.evaluateJavascript(
                     """
                     (function() {
+                      const m = document.getElementById('modalOverlay');
+                      if (m && !m.classList.contains('hidden')) {
+                        m.classList.add('hidden');
+                        return 'handled';
+                      }
+                      const c = document.getElementById('coverActionSheet');
+                      if (c && c.classList.contains('visible')) {
+                        document.getElementById('coverSheetBackdrop')?.click();
+                        return 'handled';
+                      }
                       const s = document.getElementById('settingsDrawer');
-                      if (s && s.classList.contains('open')) {
+                      if (s && s.classList.contains('visible')) {
                         document.getElementById('settingsCloseBtn')?.click();
                         return 'handled';
                       }
@@ -202,6 +240,15 @@ class MainActivity : ComponentActivity() {
             }
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (isReaderOpen && isVolumeTurnEnabled &&
+            (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)
+        ) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     override fun onDestroy() {
