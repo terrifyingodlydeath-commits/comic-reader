@@ -1,4 +1,4 @@
-name: Build and Release APK
+name: Build and Release Android APK
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create or update (e.g. v1.0.0)"
+        description: "Release tag to create or update (e.g. v3.0.0)"
         required: true
-        default: "v1.0.0"
+        default: "v3.0.0"
 
 permissions:
   contents: write
@@ -28,10 +28,24 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
+      - name: Install Rust stable toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Set up Android SDK & NDK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+
+      - name: Run Rust core & FFI unit tests
+        working-directory: foldcomic-rs
+        run: cargo test -p foldcomic-core -p foldcomic-ffi
+
+      - name: Build Rust shared libraries & generate UniFFI Kotlin bindings
+        run: |
+          chmod +x scripts/build-android-rust.sh
+          ./scripts/build-android-rust.sh
 
       - name: Set up Gradle 8.8
         uses: gradle/actions/setup-gradle@v4
@@ -43,8 +57,8 @@ jobs:
 
       - name: Stage APK asset
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk ComicFoldReader-debug.apk
-          ls -lh ComicFoldReader-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk FOLDCOMIC-android-debug.apk
+          ls -lh FOLDCOMIC-android-debug.apk
 
       - name: Publish GitHub Release
         env:
@@ -52,19 +66,19 @@ jobs:
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" ComicFoldReader-debug.apk --clobber
+            gh release upload "$TAG_NAME" FOLDCOMIC-android-debug.apk --clobber
           else
-            gh release create "$TAG_NAME" ComicFoldReader-debug.apk \
-              --title "ComicFold Reader ${TAG_NAME} (Debug APK)" \
-              --notes "Native Android (Kotlin + Jetpack Compose) debug build of ComicFold Reader.
+            gh release create "$TAG_NAME" FOLDCOMIC-android-debug.apk \
+              --title "FOLDCOMIC Native Android ${TAG_NAME}" \
+              --notes "Native Android (Kotlin + Jetpack Compose + shared Rust \`foldcomic-core\` via UniFFI) build of **FOLDCOMIC**.
 
           ### Features
-          - Fold-style 3D page-turn animation with dual-page foldable spread support
-          - Automatic foldable posture detection via Jetpack WindowManager
-          - Local archive loader for \`.cbz\` and \`.pdf\` files with \`LruCache\` prefetching
-          - Built-in 8-page sample comic (\`ASTRO FOLD #1\`)
+          - Shared Rust engine (\`foldcomic-core\` via UniFFI) for 2D spine-constrained page-curl physics, virtual spread planner, natural sorting, auto-crop, paper grain, and procedural rustle audio
+          - Native Jetpack Compose OLED AMOLED UI with Library, Saved (Bookmarks & Read Later), Stats, and Reader Settings
+          - Offline \`.cbz\`, \`.zip\`, image sets, and native \`.pdf\` rendering (\`PdfRenderer\`)
+          - Built-in 4-page **FOLDLINE #01 — Signal at Meridian** vector comic (rasterized in Rust via \`resvg\`)
+          - Automatic foldable posture detection via Jetpack WindowManager + hardware volume-key turns + haptics
 
           ### Install Notes
-          - Package: \`com.comicfold.reader\` (\`minSdk 26\`)
-          - Signed with debug key (installable on Android 8.0+)"
+          - Package: \`com.comicfold.reader\` (\`minSdk 26\`, ABIs: \`arm64-v8a\`, \`x86_64\`)"
           fi

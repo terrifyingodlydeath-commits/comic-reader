@@ -1,0 +1,26 @@
+[package]
+name = "foldcomic-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UniFFI bindings exposing foldcomic-core to native Android (Kotlin/Compose) and iOS (Swift/SwiftUI)."
+
+[lib]
+name = "foldcomic_ffi"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+default = ["sample-svg"]
+sample-svg = ["foldcomic-core/sample-svg"]
+cli = ["uniffi/cli"]
+
+[dependencies]
+foldcomic-core = { path = "../foldcomic-core", default-features = false }
+uniffi = { version = "0.28.3" }
+thiserror = "2.0"
+chrono = { version = "0.4", features = ["serde"] }

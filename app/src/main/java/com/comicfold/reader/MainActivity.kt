@@ -1,59 +1,58 @@
 package com.comicfold.reader
 
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
 import android.view.KeyEvent
-import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
-import android.webkit.JavascriptInterface
-import android.webkit.ValueCallback
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
-import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
+import androidx.window.layout.FoldingFeature
+import androidx.window.layout.WindowInfoTracker
+import com.comicfold.reader.data.AudioHaptics
+import com.comicfold.reader.data.ComicRepository
+import com.comicfold.reader.data.OpenedComic
+import com.comicfold.reader.data.toComposeColor
+import com.comicfold.reader.ui.screens.LibraryScreen
+import com.comicfold.reader.ui.screens.ReaderScreen
+import com.comicfold.reader.ui.theme.DefaultAccent
+import com.comicfold.reader.ui.theme.FoldComicTheme
+import kotlinx.coroutines.launch
+import uniffi.foldcomic_ffi.FfiLibraryFilter
+import uniffi.foldcomic_ffi.FfiSortMode
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var webView: WebView
-    private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
+    private lateinit var repository: ComicRepository
+    private lateinit var audioHaptics: AudioHaptics
 
     @Volatile
     private var isReaderOpen: Boolean = false
-
     @Volatile
     private var isVolumeTurnEnabled: Boolean = true
+    private var volumeTurnTick by mutableIntStateOf(0)
+    private var foldDualPane by mutableStateOf(false)
 
-    private val fileChooserLauncher = registerForActivityResult(
+    private var onFilesImported: ((List<Uri>) -> Unit)? = null
+
+    private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val callback = fileUploadCallback
-        fileUploadCallback = null
-        if (callback == null) return@registerForActivityResult
-
-        if (result.resultCode != Activity.RESULT_OK || result.data == null) {
-            callback.onReceiveValue(null)
-            return@registerForActivityResult
-        }
-
+        if (result.resultCode != Activity.RESULT_OK || result.data == null) return@registerForActivityResult
         val data = result.data!!
         val uris = mutableListOf<Uri>()
         val clip = data.clipData
@@ -64,177 +63,236 @@ class MainActivity : ComponentActivity() {
         } else {
             data.data?.let { uris.add(it) }
         }
-        callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+        if (uris.isNotEmpty()) {
+            onFilesImported?.invoke(uris)
+        }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.BLACK),
             navigationBarStyle = SystemBarStyle.dark(Color.BLACK)
         )
 
-        webView = WebView(this).apply {
-            setBackgroundColor(Color.BLACK)
-            overScrollMode = View.OVER_SCROLL_NEVER
-            isVerticalScrollBarEnabled = false
-            isHorizontalScrollBarEnabled = false
+        repository = ComicRepository(applicationContext)
+        audioHaptics = AudioHaptics(applicationContext).also { it.prewarm() }
+
+        // Observe foldable hinge/posture changes via Jetpack WindowManager
+        lifecycleScope.launch {
+            WindowInfoTracker.getOrCreate(this@MainActivity)
+                .windowLayoutInfo(this@MainActivity)
+                .collect { layoutInfo ->
+                    val folding = layoutInfo.displayFeatures
+                        .filterIsInstance<FoldingFeature>()
+                        .firstOrNull()
+                    foldDualPane = folding != null && folding.state == FoldingFeature.State.FLAT
+                }
         }
 
-        with(webView.settings) {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            databaseEnabled = true
-            allowFileAccess = true
-            allowContentAccess = true
-            mediaPlaybackRequiresUserGesture = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            cacheMode = WebSettings.LOAD_DEFAULT
-            useWideViewPort = true
-            loadWithOverviewMode = true
-            setSupportZoom(false)
-            builtInZoomControls = false
-            displayZoomControls = false
-        }
+        setContent {
+            val scope = rememberCoroutineScope()
+            var activeComic by remember { mutableStateOf<OpenedComic?>(null) }
+            var activeInitialPage by remember { mutableIntStateOf(0) }
+            var activeCoverOffset by remember { mutableStateOf(false) }
+            var sampleCover by remember { mutableStateOf<Bitmap?>(null) }
+            var errorMessage by remember { mutableStateOf<String?>(null) }
 
-        webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
+            var filter by remember { mutableStateOf(FfiLibraryFilter.ALL) }
+            var sort by remember { mutableStateOf(FfiSortMode.RECENT) }
+            var searchQuery by remember { mutableStateOf("") }
+            var stateVersion by remember { mutableIntStateOf(0) }
 
-        webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(
-                view: WebView?,
-                request: WebResourceRequest?
-            ): Boolean {
-                val url = request?.url?.toString() ?: return false
-                return if (url.startsWith("file://") || url.startsWith("data:") || url.startsWith("blob:")) {
-                    false
-                } else {
-                    runCatching {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    }
-                    true
+            LaunchedEffect(Unit) {
+                sampleCover = repository.getSampleCover()
+            }
+
+            val refreshState = { stateVersion++ }
+
+            val allHistory = remember(stateVersion) {
+                repository.stateStore.filteredHistory(FfiLibraryFilter.ALL, "", FfiSortMode.RECENT)
+            }
+            val filteredHistory = remember(stateVersion, filter, searchQuery, sort) {
+                repository.stateStore.filteredHistory(filter, searchQuery, sort)
+            }
+            val bookmarks = remember(stateVersion) {
+                repository.stateStore.getBookmarks()
+            }
+            val readLaterIds = remember(stateVersion) {
+                repository.stateStore.getReadLaterIds().toSet()
+            }
+            val stats = remember(stateVersion) {
+                repository.stateStore.getStats()
+            }
+            val settings = remember(stateVersion) {
+                repository.stateStore.getSettings()
+            }
+            val viewMode = remember(stateVersion) {
+                repository.stateStore.getViewMode()
+            }
+            val direction = remember(stateVersion) {
+                repository.stateStore.getDirection()
+            }
+
+            onFilesImported = { uris ->
+                scope.launch {
+                    repository.importUris(uris)
+                        .onSuccess { opened ->
+                            errorMessage = null
+                            activeInitialPage = 0
+                            activeCoverOffset = false
+                            activeComic = opened
+                            refreshState()
+                        }
+                        .onFailure { err ->
+                            errorMessage = err.message ?: "Failed to import comic."
+                        }
                 }
             }
-        }
 
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onShowFileChooser(
-                webView: WebView?,
-                filePathCallback: ValueCallback<Array<Uri>>?,
-                fileChooserParams: FileChooserParams?
-            ): Boolean {
-                fileUploadCallback?.onReceiveValue(null)
-                fileUploadCallback = filePathCallback
+            val accentColor = activeComic?.accent?.toComposeColor() ?: DefaultAccent
 
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                    putExtra(
-                        Intent.EXTRA_MIME_TYPES,
-                        arrayOf(
-                            "application/pdf",
-                            "application/vnd.comicbook+zip",
-                            "application/zip",
-                            "image/jpeg",
-                            "image/png",
-                            "image/webp"
-                        )
+            FoldComicTheme(accent = accentColor) {
+                val comic = activeComic
+                if (comic == null) {
+                    LibraryScreen(
+                        history = filteredHistory,
+                        allHistory = allHistory,
+                        bookmarks = bookmarks,
+                        readLaterIds = readLaterIds,
+                        stats = stats,
+                        filter = filter,
+                        sort = sort,
+                        searchQuery = searchQuery,
+                        sampleCover = sampleCover,
+                        errorMessage = errorMessage,
+                        onDismissError = { errorMessage = null },
+                        onFilterChange = { filter = it },
+                        onSortCycle = {
+                            sort = when (sort) {
+                                FfiSortMode.RECENT -> FfiSortMode.TITLE
+                                FfiSortMode.TITLE -> FfiSortMode.PROGRESS
+                                FfiSortMode.PROGRESS -> FfiSortMode.RECENT
+                            }
+                        },
+                        onSearchChange = { searchQuery = it },
+                        onOpenComic = { entry, jumpPage ->
+                            scope.launch {
+                                repository.openSavedPath(entry.id, entry.sourcePath)
+                                    .onSuccess { opened ->
+                                        errorMessage = null
+                                        activeInitialPage = jumpPage ?: entry.lastPage.toInt()
+                                        activeCoverOffset = entry.coverOffset
+                                        activeComic = opened
+                                    }
+                                    .onFailure { err ->
+                                        errorMessage = err.message ?: "Unable to open comic."
+                                    }
+                            }
+                        },
+                        onPickFiles = { launchComicPicker() },
+                        onToggleReadLater = { id ->
+                            repository.stateStore.toggleReadLater(id)
+                            repository.saveState()
+                            refreshState()
+                        },
+                        onToggleCoverOffset = { id ->
+                            repository.stateStore.toggleCoverOffset(id)
+                            repository.saveState()
+                            refreshState()
+                        },
+                        onRemoveComic = { entry ->
+                            repository.stateStore.removeHistoryEntry(entry.id)
+                            repository.deleteLocalFileIfManaged(entry.sourcePath)
+                            repository.saveState()
+                            refreshState()
+                        },
+                        onResetStats = {
+                            repository.stateStore.resetStats()
+                            repository.saveState()
+                            refreshState()
+                        }
                     )
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                }
-
-                return try {
-                    fileChooserLauncher.launch(Intent.createChooser(intent, "Open comic or images"))
-                    true
-                } catch (_: Exception) {
-                    fileUploadCallback = null
-                    false
+                } else {
+                    ReaderScreen(
+                        comic = comic,
+                        repository = repository,
+                        audioHaptics = audioHaptics,
+                        initialPage = activeInitialPage,
+                        initialDirection = direction,
+                        initialCoverOffset = activeCoverOffset,
+                        initialViewMode = viewMode,
+                        initialSettings = settings,
+                        foldDualPane = foldDualPane,
+                        volumeTurnTick = volumeTurnTick,
+                        onReaderStateChanged = { open, volumeTurn, keepAwake ->
+                            isReaderOpen = open
+                            isVolumeTurnEnabled = volumeTurn
+                            runOnUiThread {
+                                if (keepAwake) {
+                                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                } else {
+                                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                }
+                            }
+                        },
+                        onSettingsChanged = { updated ->
+                            repository.stateStore.updateSettings(updated)
+                            repository.saveState()
+                        },
+                        onViewModeChanged = { next ->
+                            repository.stateStore.setViewMode(next)
+                            repository.saveState()
+                        },
+                        onDirectionChanged = { next ->
+                            repository.stateStore.setDirection(next)
+                            repository.saveState()
+                        },
+                        onBack = {
+                            activeComic = null
+                            volumeTurnTick = 0
+                            refreshState()
+                        }
+                    )
                 }
             }
         }
+    }
 
-        // Android WebView ignores padding set directly on itself for HTML viewport layout.
-        // Wrap it in a FrameLayout padded by system bars, display cutouts, and IME insets,
-        // and consume the insets so WebView does not apply double safe-area padding.
-        val rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-            addView(
-                webView,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
+    private fun launchComicPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf(
+                    "application/vnd.comicbook+zip",
+                    "application/zip",
+                    "application/pdf",
+                    "image/jpeg",
+                    "image/png",
+                    "image/webp"
                 )
             )
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         }
-
-        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-            )
-            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            v.setPadding(
-                bars.left,
-                bars.top,
-                bars.right,
-                maxOf(bars.bottom, ime.bottom)
-            )
-            WindowInsetsCompat.CONSUMED
+        runCatching {
+            filePickerLauncher.launch(Intent.createChooser(intent, "Open .cbz, .pdf, or images"))
         }
-
-        setContentView(rootContainer)
-        ViewCompat.requestApplyInsets(rootContainer)
-        webView.loadUrl("file:///android_asset/foldcomic.html")
-
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                webView.evaluateJavascript(
-                    """
-                    (function() {
-                      const m = document.getElementById('modalOverlay');
-                      if (m && !m.classList.contains('hidden')) {
-                        m.classList.add('hidden');
-                        return 'handled';
-                      }
-                      const c = document.getElementById('coverActionSheet');
-                      if (c && c.classList.contains('visible')) {
-                        document.getElementById('coverSheetBackdrop')?.click();
-                        return 'handled';
-                      }
-                      const s = document.getElementById('settingsDrawer');
-                      if (s && s.classList.contains('visible')) {
-                        document.getElementById('settingsCloseBtn')?.click();
-                        return 'handled';
-                      }
-                      if (window.foldcomicBridge && window.foldcomicBridge.isReaderOpen()) {
-                        document.getElementById('homeBtn')?.click();
-                        return 'handled';
-                      }
-                      return 'exit';
-                    })();
-                    """.trimIndent()
-                ) { result ->
-                    if (result != "\"handled\"") {
-                        isEnabled = false
-                        onBackPressedDispatcher.onBackPressed()
-                        isEnabled = true
-                    }
-                }
-            }
-        })
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (isReaderOpen && isVolumeTurnEnabled) {
             when (keyCode) {
                 KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                    webView.evaluateJavascript("window.foldcomicBridge?.turnPage(1);", null)
+                    // Odd tick = forward (+1)
+                    volumeTurnTick = if (volumeTurnTick % 2 == 1) volumeTurnTick + 2 else volumeTurnTick + 1
                     return true
                 }
                 KeyEvent.KEYCODE_VOLUME_UP -> {
-                    webView.evaluateJavascript("window.foldcomicBridge?.turnPage(-1);", null)
+                    // Even non-zero tick = backward (-1)
+                    volumeTurnTick = if (volumeTurnTick % 2 == 0) volumeTurnTick + 2 else volumeTurnTick + 1
                     return true
                 }
             }
@@ -252,54 +310,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        fileUploadCallback?.onReceiveValue(null)
-        fileUploadCallback = null
-        if (::webView.isInitialized) {
-            webView.destroy()
+        if (::repository.isInitialized) {
+            repository.saveState()
+            repository.closePdf()
         }
         super.onDestroy()
-    }
-
-    inner class AndroidBridge {
-
-        @JavascriptInterface
-        fun hapticTick(strength: String?) {
-            runOnUiThread {
-                val durationMs = if (strength == "light") 8L else 14L
-                val amplitude = if (strength == "light") 90 else 180
-                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val mgr = getSystemService(VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                    mgr?.defaultVibrator
-                } else {
-                    @Suppress("DEPRECATION")
-                    getSystemService(VIBRATOR_SERVICE) as? Vibrator
-                }
-                if (vibrator?.hasVibrator() == true) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        vibrator.vibrate(VibrationEffect.createOneShot(durationMs, amplitude))
-                    } else {
-                        @Suppress("DEPRECATION")
-                        vibrator.vibrate(durationMs)
-                    }
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun setKeepScreenOn(keepOn: Boolean) {
-            runOnUiThread {
-                if (keepOn) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun setReaderState(readerOpen: Boolean, volumeTurn: Boolean) {
-            isReaderOpen = readerOpen
-            isVolumeTurnEnabled = volumeTurn
-        }
     }
 }

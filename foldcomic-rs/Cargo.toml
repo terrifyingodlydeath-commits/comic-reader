@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/foldcomic-core",
     "crates/foldcomic-app",
+    "crates/foldcomic-ffi",
 ]
 
 [workspace.package]

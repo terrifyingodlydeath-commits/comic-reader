@@ -13,8 +13,12 @@ android {
         applicationId = "com.comicfold.reader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.1.0"
+        versionCode = 4
+        versionName = "3.0.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
 
         vectorDrawables {
             useSupportLibrary = true
@@ -48,6 +52,9 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        jniLibs {
+            useLegacyPackaging = false
+        }
     }
 }
 
@@ -65,6 +72,9 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.window:window:1.3.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // UniFFI runtime dependency for calling shared Rust core (libfoldcomic_ffi.so)
+    implementation("net.java.dev.jna:jna:5.15.0@aar")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

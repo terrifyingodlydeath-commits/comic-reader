@@ -10,3 +10,11 @@
 .cxx
 *.apk
 *.aab
+*.ipa
+
+# Generated UniFFI bindings & native artifacts
+/app/src/main/jniLibs/
+/app/src/main/java/uniffi/
+/ios/Frameworks/
+/ios/Generated/
+/ios/*.xcodeproj/
