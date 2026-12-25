@@ -33,8 +33,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.comicfold.reader
-        MARKETING_VERSION: "3.0.0"
-        CURRENT_PROJECT_VERSION: "4"
+        MARKETING_VERSION: "3.1.0"
+        CURRENT_PROJECT_VERSION: "5"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_FILE: FoldComic/Info.plist
         CODE_SIGN_STYLE: Automatic
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
