@@ -13,6 +13,14 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -30,6 +38,7 @@ import com.comicfold.reader.data.toComposeColor
 import com.comicfold.reader.ui.screens.LibraryScreen
 import com.comicfold.reader.ui.screens.ReaderScreen
 import com.comicfold.reader.ui.theme.DefaultAccent
+import com.comicfold.reader.ui.theme.EaseSpring
 import com.comicfold.reader.ui.theme.FoldComicTheme
 import kotlinx.coroutines.launch
 import uniffi.foldcomic_ffi.FfiLibraryFilter
@@ -151,10 +160,29 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            val accentColor = activeComic?.accent?.toComposeColor() ?: DefaultAccent
+            val targetAccent = activeComic?.accent?.toComposeColor() ?: DefaultAccent
+            val accentColor by animateColorAsState(
+                targetValue = targetAccent,
+                animationSpec = tween(260, easing = EaseSpring),
+                label = "appAccent"
+            )
 
             FoldComicTheme(accent = accentColor) {
-                val comic = activeComic
+                AnimatedContent(
+                    targetState = activeComic,
+                    transitionSpec = {
+                        if (targetState != null) {
+                            (fadeIn(tween(240, easing = EaseSpring)) +
+                                scaleIn(tween(280, easing = EaseSpring), initialScale = 0.96f)) togetherWith
+                                fadeOut(tween(180))
+                        } else {
+                            fadeIn(tween(200)) togetherWith
+                                (fadeOut(tween(180)) +
+                                    scaleOut(tween(180, easing = EaseSpring), targetScale = 0.94f))
+                        }
+                    },
+                    label = "libraryReaderTransition"
+                ) { comic ->
                 if (comic == null) {
                     LibraryScreen(
                         history = filteredHistory,
@@ -255,6 +283,7 @@ class MainActivity : ComponentActivity() {
                             refreshState()
                         }
                     )
+                }
                 }
             }
         }

@@ -1,9 +1,19 @@
 package com.comicfold.reader.ui.screens
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.keyframes
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,19 +29,18 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
-import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.ViewStream
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -59,11 +68,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,7 +91,14 @@ import com.comicfold.reader.ui.components.FoldCurlController
 import com.comicfold.reader.ui.components.FoldPageTurnView
 import com.comicfold.reader.ui.components.PageRenderAsset
 import com.comicfold.reader.ui.components.WebtoonReaderView
+import com.comicfold.reader.ui.theme.AccentInk
+import com.comicfold.reader.ui.theme.EaseSpring
+import com.comicfold.reader.ui.theme.GlassSurface
+import com.comicfold.reader.ui.theme.OledBg
+import com.comicfold.reader.ui.theme.RadiusLg
+import com.comicfold.reader.ui.theme.RadiusPill
 import com.comicfold.reader.ui.theme.SurfaceBorder
+import com.comicfold.reader.ui.theme.SurfaceBorderStrong
 import com.comicfold.reader.ui.theme.SurfaceElevated
 import com.comicfold.reader.ui.theme.TextMuted
 import com.comicfold.reader.ui.theme.TextPrimary
@@ -118,6 +141,10 @@ fun ReaderScreen(
     var showJumpDialog by remember { mutableStateOf(false) }
     var jumpInput by remember { mutableStateOf("") }
     var paperTexture by remember { mutableStateOf<Bitmap?>(null) }
+    var pillPulseCount by remember { mutableIntStateOf(0) }
+    var inReadLater by remember(comic.id) {
+        mutableStateOf(repository.stateStore.getReadLaterIds().contains(comic.id))
+    }
 
     val curlController = remember { FoldCurlController() }
     val pageAssets = remember(comic.id, settings.contrastBoost) {
@@ -197,13 +224,13 @@ fun ReaderScreen(
         repository.saveState()
     }
 
-    // Handle hardware volume-key turns passed down from MainActivity
+    // Match v2.1 (b761537): instant page jump on hardware volume keys (no curl animation lag)
     LaunchedEffect(volumeTurnTick) {
-        if (volumeTurnTick > 0 && !isWebtoon) {
+        if (volumeTurnTick > 0 && !isWebtoon && slots.isNotEmpty()) {
             val delta = if (volumeTurnTick % 2 == 1) 1 else -1
-            if (curlController.triggerTurn(delta) && settings.soundEnabled) {
-                audioHaptics.playPaperRustle()
-            }
+            curlController.cancel()
+            slotIndex = (slotIndex + delta).coerceIn(0, slots.lastIndex)
+            if (settings.haptics) audioHaptics.hapticTick(true)
         }
     }
 
@@ -238,265 +265,415 @@ fun ReaderScreen(
     }
 
     val accent = MaterialTheme.colorScheme.primary
+    val currentBgAsset = pageAssets[currentPrimaryPage]
+    val modeKey = when {
+        isWebtoon -> "webtoon"
+        effectiveDual -> "dual"
+        else -> "single"
+    }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        if (isWebtoon) {
-            // Ensure pages decode eagerly as user scrolls in Webtoon mode
-            LaunchedEffect(lastPageIndex, comic.id, settings.contrastBoost) {
-                val range = (lastPageIndex - 1).coerceAtLeast(0)..(lastPageIndex + 3).coerceAtMost(comic.pageCount - 1)
-                withContext(Dispatchers.IO) {
-                    for (idx in range) {
-                        if (pageAssets.containsKey(idx)) continue
-                        val bmp = repository.loadPage(comic, idx, 1080, settings.contrastBoost) ?: continue
-                        withContext(Dispatchers.Main) {
-                            pageAssets[idx] = PageRenderAsset(bmp, CropBounds.FULL)
+    val pillPulseScale by animateFloatAsState(
+        targetValue = 1f,
+        animationSpec = if (pillPulseCount > 0) {
+            keyframes {
+                durationMillis = 220
+                1f at 0
+                1.08f at 99
+                1f at 220
+            }
+        } else {
+            tween(1)
+        },
+        label = "modePillPulse"
+    )
+
+    Box(modifier = Modifier.fillMaxSize().background(OledBg)) {
+        // Ambient blurred backdrop cross-fade matching v2.1 #bgCanvasA/#bgCanvasB
+        AnimatedContent(
+            targetState = currentBgAsset?.bitmap,
+            transitionSpec = { fadeIn(tween(420)) togetherWith fadeOut(tween(420)) },
+            label = "ambientBg",
+            modifier = Modifier.fillMaxSize()
+        ) { bmp ->
+            if (bmp != null && !bmp.isRecycled) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(0.18f)
+                )
+            }
+        }
+        // Dark ambient scrim keeping OLED readability
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(Color(0x66000000), Color(0xE6000000))
+                    )
+                )
+        )
+
+        // Animated reading surface matching v2.1 modeEnterDual/Single/Webtoon
+        AnimatedContent(
+            targetState = modeKey,
+            transitionSpec = {
+                when (targetState) {
+                    "webtoon" -> (slideInVertically(tween(260, easing = EaseSpring)) { 48 } + fadeIn(tween(220))) togetherWith
+                        (slideOutVertically(tween(140)) { 24 } + fadeOut(tween(140)))
+                    "dual" -> (scaleIn(tween(280, easing = EaseSpring), initialScale = 0.93f) + fadeIn(tween(220))) togetherWith
+                        (scaleOut(tween(120), targetScale = 0.96f) + fadeOut(tween(120)))
+                    else -> (scaleIn(tween(250, easing = EaseSpring), initialScale = 1.04f) + fadeIn(tween(200))) togetherWith
+                        (scaleOut(tween(120), targetScale = 0.96f) + fadeOut(tween(120)))
+                }
+            },
+            label = "readerModeTransition",
+            modifier = Modifier.fillMaxSize()
+        ) { mode ->
+            if (mode == "webtoon") {
+                LaunchedEffect(lastPageIndex, comic.id, settings.contrastBoost) {
+                    val range = (lastPageIndex - 1).coerceAtLeast(0)..(lastPageIndex + 3).coerceAtMost(comic.pageCount - 1)
+                    withContext(Dispatchers.IO) {
+                        for (idx in range) {
+                            if (pageAssets.containsKey(idx)) continue
+                            val bmp = repository.loadPage(comic, idx, 1080, settings.contrastBoost) ?: continue
+                            withContext(Dispatchers.Main) {
+                                pageAssets[idx] = PageRenderAsset(bmp, CropBounds.FULL)
+                            }
                         }
                     }
                 }
+                WebtoonReaderView(
+                    pageCount = comic.pageCount,
+                    settings = settings,
+                    resolvePage = { pageAssets[it] },
+                    onVisiblePageChanged = { lastPageIndex = it },
+                    onCenterTap = { showChrome = !showChrome }
+                )
+            } else {
+                FoldPageTurnView(
+                    controller = curlController,
+                    currentSlot = currentSlot,
+                    destSlot = destSlot,
+                    slotIndex = slotIndex,
+                    slotCount = slots.size,
+                    isDual = effectiveDual,
+                    direction = direction,
+                    settings = settings,
+                    paperTexture = paperTexture,
+                    resolvePage = { pageAssets[it] },
+                    onCommitSlot = { dest ->
+                        slotIndex = dest.coerceIn(0, (slots.size - 1).coerceAtLeast(0))
+                    },
+                    onCenterTap = { showChrome = !showChrome },
+                    onHapticTick = { light -> audioHaptics.hapticTick(light) },
+                    onPlayRustle = { audioHaptics.playPaperRustle() }
+                )
             }
-            WebtoonReaderView(
-                pageCount = comic.pageCount,
-                settings = settings,
-                resolvePage = { pageAssets[it] },
-                onVisiblePageChanged = { lastPageIndex = it },
-                onCenterTap = { showChrome = !showChrome }
-            )
-        } else {
-            FoldPageTurnView(
-                controller = curlController,
-                currentSlot = currentSlot,
-                destSlot = destSlot,
-                slotIndex = slotIndex,
-                slotCount = slots.size,
-                isDual = effectiveDual,
-                direction = direction,
-                settings = settings,
-                paperTexture = paperTexture,
-                resolvePage = { pageAssets[it] },
-                onCommitSlot = { dest ->
-                    slotIndex = dest.coerceIn(0, (slots.size - 1).coerceAtLeast(0))
-                },
-                onCenterTap = { showChrome = !showChrome },
-                onHapticTick = { light -> audioHaptics.hapticTick(light) },
-                onPlayRustle = { audioHaptics.playPaperRustle() }
-            )
         }
 
-        // Top glass HUD overlay
+        // Floating glass pill Top Bar matching v2.1 #readerTopBar
         AnimatedVisibility(
             visible = showChrome,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.align(Alignment.TopCenter)
+            enter = slideInVertically(tween(240, easing = EaseSpring)) { -it - 24 } + fadeIn(tween(200)),
+            exit = slideOutVertically(tween(200, easing = EaseSpring)) { -it - 24 } + fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 12.dp, start = 14.dp, end = 14.dp)
         ) {
             Surface(
-                color = Color(0xD8111216),
-                modifier = Modifier.fillMaxWidth()
+                color = GlassSurface,
+                shape = RoundedCornerShape(RadiusPill),
+                modifier = Modifier
+                    .widthIn(max = 580.dp)
+                    .fillMaxWidth()
+                    .shadow(16.dp, RoundedCornerShape(RadiusPill))
+                    .border(1.dp, SurfaceBorderStrong, RoundedCornerShape(RadiusPill))
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .statusBarsPadding()
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(38.dp)) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
-                            tint = TextPrimary
+                            contentDescription = "Back to Library",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = comic.title,
-                            color = TextPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val sub = if (isWebtoon) {
-                            "Webtoon · ${lastPageIndex + 1} / ${comic.pageCount}"
-                        } else {
-                            currentSlot?.label ?: "${lastPageIndex + 1} / ${comic.pageCount}"
-                        }
-                        Text(
-                            text = sub,
-                            color = accent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                    IconButton(onClick = {
-                        val next = when (viewMode) {
-                            FfiViewMode.AUTO -> FfiViewMode.DUAL
-                            FfiViewMode.DUAL -> FfiViewMode.SINGLE
-                            FfiViewMode.SINGLE -> FfiViewMode.WEBTOON
-                            FfiViewMode.WEBTOON -> FfiViewMode.AUTO
-                        }
-                        viewMode = next
-                        onViewModeChanged(next)
-                    }) {
-                        Icon(
-                            imageVector = when (viewMode) {
-                                FfiViewMode.WEBTOON -> Icons.Rounded.ViewStream
-                                FfiViewMode.SINGLE -> Icons.Rounded.Description
-                                else -> Icons.Rounded.AutoStories
-                            },
-                            contentDescription = "View mode",
-                            tint = TextPrimary
-                        )
-                    }
-                    IconButton(onClick = {
-                        val added = repository.stateStore.toggleBookmark(
-                            comicId = comic.id,
-                            comicTitle = comic.title,
-                            pageIndex = currentPrimaryPage.toUInt()
-                        )
-                        repository.saveState()
-                        isBookmarked = added
-                        if (settings.haptics) audioHaptics.hapticTick(true)
-                    }) {
+                    Text(
+                        text = comic.title,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 6.dp)
+                    )
+                    IconButton(
+                        onClick = {
+                            val added = repository.stateStore.toggleBookmark(
+                                comicId = comic.id,
+                                comicTitle = comic.title,
+                                pageIndex = currentPrimaryPage.toUInt()
+                            )
+                            repository.saveState()
+                            isBookmarked = added
+                            if (settings.haptics) audioHaptics.hapticTick(true)
+                        },
+                        modifier = Modifier.size(38.dp)
+                    ) {
                         Icon(
                             imageVector = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                            contentDescription = "Bookmark",
-                            tint = if (isBookmarked) accent else TextPrimary
+                            contentDescription = "Bookmark page",
+                            tint = if (isBookmarked) accent else TextPrimary,
+                            modifier = Modifier.size(19.dp)
                         )
                     }
-                    IconButton(onClick = { showSettings = true }) {
+                    IconButton(
+                        onClick = { showSettings = true },
+                        modifier = Modifier.size(38.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Tune,
-                            contentDescription = "Settings",
-                            tint = TextPrimary
+                            contentDescription = "Reader settings",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
             }
         }
 
-        // Bottom glass scrubber HUD
+        // Floating glass pill Bottom Controls Bar matching v2.1 #controlsBar
         AnimatedVisibility(
             visible = showChrome,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.align(Alignment.BottomCenter)
+            enter = slideInVertically(tween(240, easing = EaseSpring)) { it + 24 } + fadeIn(tween(200)),
+            exit = slideOutVertically(tween(200, easing = EaseSpring)) { it + 24 } + fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp, start = 14.dp, end = 14.dp)
         ) {
             Surface(
-                color = Color(0xD8111216),
-                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-                modifier = Modifier.fillMaxWidth()
+                color = GlassSurface,
+                shape = RoundedCornerShape(RadiusLg),
+                modifier = Modifier
+                    .widthIn(max = 580.dp)
+                    .fillMaxWidth()
+                    .shadow(18.dp, RoundedCornerShape(RadiusLg))
+                    .border(1.dp, SurfaceBorderStrong, RoundedCornerShape(RadiusLg))
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 18.dp, vertical = 10.dp)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        val maxSlot = (slots.size - 1).coerceAtLeast(1)
+                        Slider(
+                            value = slotIndex.coerceIn(0, maxSlot).toFloat(),
+                            onValueChange = { v ->
+                                curlController.cancel()
+                                slotIndex = v.roundToInt().coerceIn(0, (slots.size - 1).coerceAtLeast(0))
+                            },
+                            valueRange = 0f..maxSlot.toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = accent,
+                                activeTrackColor = accent,
+                                inactiveTrackColor = Color(0x33FFFFFF)
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
                         val label = if (isWebtoon) {
                             "${lastPageIndex + 1} / ${comic.pageCount}"
                         } else {
                             currentSlot?.label ?: "${lastPageIndex + 1} / ${comic.pageCount}"
                         }
-                        Text(
-                            text = label,
-                            color = TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
+                        Surface(
+                            color = Color(0x18FFFFFF),
+                            shape = RoundedCornerShape(RadiusPill),
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(RadiusPill))
                                 .clickable {
                                     jumpInput = (currentPrimaryPage + 1).toString()
                                     showJumpDialog = true
                                 }
-                                .padding(horizontal = 6.dp, vertical = 3.dp)
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            MiniPill(
-                                text = if (direction == FfiReadingDirection.RTL) "RTL" else "LTR",
-                                active = direction == FfiReadingDirection.RTL,
-                                onClick = {
-                                    val next = if (direction == FfiReadingDirection.LTR) {
-                                        FfiReadingDirection.RTL
-                                    } else {
-                                        FfiReadingDirection.LTR
-                                    }
-                                    direction = next
-                                    onDirectionChanged(next)
-                                }
-                            )
-                            if (effectiveDual) {
-                                MiniPill(
-                                    text = "+1 Cover",
-                                    active = coverOffset,
-                                    onClick = {
-                                        coverOffset = repository.stateStore.toggleCoverOffset(comic.id)
-                                        repository.saveState()
-                                    }
-                                )
-                            }
-                            MiniPill(
-                                text = when (viewMode) {
-                                    FfiViewMode.AUTO -> "Auto"
-                                    FfiViewMode.SINGLE -> "Single"
-                                    FfiViewMode.DUAL -> "Dual"
-                                    FfiViewMode.WEBTOON -> "Webtoon"
-                                },
-                                active = false,
-                                onClick = { showSettings = true }
+                        ) {
+                            Text(
+                                text = label,
+                                color = TextPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                             )
                         }
                     }
 
-                    val maxSlot = (slots.size - 1).coerceAtLeast(1)
-                    Slider(
-                        value = slotIndex.coerceIn(0, maxSlot).toFloat(),
-                        onValueChange = { v ->
-                            curlController.cancel()
-                            slotIndex = v.roundToInt().coerceIn(0, (slots.size - 1).coerceAtLeast(0))
-                        },
-                        valueRange = 0f..maxSlot.toFloat(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = accent,
-                            activeTrackColor = accent,
-                            inactiveTrackColor = SurfaceElevated
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer {
+                                scaleX = pillPulseScale
+                                scaleY = pillPulseScale
+                            },
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        MiniPill(
+                            text = when (viewMode) {
+                                FfiViewMode.AUTO -> if (effectiveDual) "Dual" else "Single"
+                                FfiViewMode.SINGLE -> "Single"
+                                FfiViewMode.DUAL -> "Dual"
+                                FfiViewMode.WEBTOON -> "Webtoon"
+                            },
+                            active = viewMode != FfiViewMode.AUTO,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val next = when (viewMode) {
+                                    FfiViewMode.AUTO -> FfiViewMode.DUAL
+                                    FfiViewMode.DUAL -> FfiViewMode.SINGLE
+                                    FfiViewMode.SINGLE -> FfiViewMode.WEBTOON
+                                    FfiViewMode.WEBTOON -> FfiViewMode.AUTO
+                                }
+                                viewMode = next
+                                pillPulseCount++
+                                onViewModeChanged(next)
+                            }
                         )
-                    )
+                        if (effectiveDual) {
+                            MiniPill(
+                                text = "+1 Cover",
+                                active = coverOffset,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    coverOffset = repository.stateStore.toggleCoverOffset(comic.id)
+                                    repository.saveState()
+                                    pillPulseCount++
+                                }
+                            )
+                        }
+                        MiniPill(
+                            text = if (direction == FfiReadingDirection.RTL) "RTL" else "LTR",
+                            active = direction == FfiReadingDirection.RTL,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val next = if (direction == FfiReadingDirection.LTR) {
+                                    FfiReadingDirection.RTL
+                                } else {
+                                    FfiReadingDirection.LTR
+                                }
+                                direction = next
+                                pillPulseCount++
+                                onDirectionChanged(next)
+                            }
+                        )
+                    }
                 }
             }
         }
     }
 
-    // Reader Settings Sheet
+    // Reader Settings Sheet matching v2.1 #settingsDrawer with sliding segmented controls
     if (showSettings) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showSettings = false },
             sheetState = sheetState,
             containerColor = SurfaceElevated,
-            contentColor = TextPrimary
+            contentColor = TextPrimary,
+            shape = RoundedCornerShape(topStart = RadiusLg, topEnd = RadiusLg)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp)
+                    .padding(bottom = 26.dp)
             ) {
-                Text(
-                    text = "Reader Settings",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Reader Settings",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    IconButton(
+                        onClick = { showSettings = false },
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x14FFFFFF))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            tint = TextMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
 
+                Spacer(modifier = Modifier.height(14.dp))
+                SheetGroupLabel("READING MODE")
+                SlidingSegmentedControl(
+                    labels = listOf("Single", "Dual", "Webtoon"),
+                    selectedIndex = when (viewMode) {
+                        FfiViewMode.SINGLE -> 0
+                        FfiViewMode.DUAL -> 1
+                        FfiViewMode.WEBTOON -> 2
+                        FfiViewMode.AUTO -> if (effectiveDual) 1 else 0
+                    },
+                    accent = accent,
+                    onSelect = { idx ->
+                        val next = when (idx) {
+                            0 -> FfiViewMode.SINGLE
+                            1 -> FfiViewMode.DUAL
+                            else -> FfiViewMode.WEBTOON
+                        }
+                        viewMode = next
+                        pillPulseCount++
+                        onViewModeChanged(next)
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+                SheetGroupLabel("DIRECTION & PAIRING")
+                SlidingSegmentedControl(
+                    labels = listOf("LTR (Comics)", "RTL (Manga)"),
+                    selectedIndex = if (direction == FfiReadingDirection.RTL) 1 else 0,
+                    accent = accent,
+                    onSelect = { idx ->
+                        val next = if (idx == 1) FfiReadingDirection.RTL else FfiReadingDirection.LTR
+                        direction = next
+                        pillPulseCount++
+                        onDirectionChanged(next)
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+                SheetGroupLabel("DISPLAY & OLED")
                 SettingSlider(
-                    label = "Brightness",
+                    label = "Page Brightness",
                     valueText = "${settings.brightness.roundToInt()}%",
                     value = settings.brightness,
                     range = 30f..100f,
@@ -506,7 +683,7 @@ fun ReaderScreen(
                     }
                 )
                 SettingSlider(
-                    label = "Warmth (Paper Tint)",
+                    label = "Warmth Filter",
                     valueText = "${settings.warmth.roundToInt()}%",
                     value = settings.warmth,
                     range = 0f..100f,
@@ -526,9 +703,7 @@ fun ReaderScreen(
                     }
                 )
 
-                HorizontalDivider(color = SurfaceBorder, modifier = Modifier.padding(vertical = 8.dp))
-
-                SettingSwitch("OLED Contrast Boost", settings.contrastBoost) {
+                SettingSwitch("OLED Manga Contrast Boost", settings.contrastBoost) {
                     settings = settings.copy(contrastBoost = it)
                     onSettingsChanged(settings)
                 }
@@ -536,19 +711,19 @@ fun ReaderScreen(
                     settings = settings.copy(autoCrop = it)
                     onSettingsChanged(settings)
                 }
-                SettingSwitch("Paper Grain Texture", settings.paperTexture) {
+                SettingSwitch("Paper Texture", settings.paperTexture) {
                     settings = settings.copy(paperTexture = it)
                     onSettingsChanged(settings)
                 }
-                SettingSwitch("Paper Rustle Sound", settings.soundEnabled) {
-                    settings = settings.copy(soundEnabled = it)
-                    onSettingsChanged(settings)
-                }
-                SettingSwitch("Edge-Tap Page Turn", settings.edgeTapTurn) {
+
+                HorizontalDivider(color = SurfaceBorder, modifier = Modifier.padding(vertical = 10.dp))
+                SheetGroupLabel("CONTROLS & HARDWARE")
+
+                SettingSwitch("Edge Tap-to-Turn", settings.edgeTapTurn) {
                     settings = settings.copy(edgeTapTurn = it)
                     onSettingsChanged(settings)
                 }
-                SettingSwitch("Volume Keys Turn Pages", settings.volumeTurn) {
+                SettingSwitch("Volume Button Turn", settings.volumeTurn) {
                     settings = settings.copy(volumeTurn = it)
                     onSettingsChanged(settings)
                 }
@@ -556,9 +731,18 @@ fun ReaderScreen(
                     settings = settings.copy(haptics = it)
                     onSettingsChanged(settings)
                 }
+                SettingSwitch("Page Flip Sound", settings.soundEnabled) {
+                    settings = settings.copy(soundEnabled = it)
+                    onSettingsChanged(settings)
+                }
                 SettingSwitch("Keep Screen Awake", settings.keepAwake) {
                     settings = settings.copy(keepAwake = it)
                     onSettingsChanged(settings)
+                }
+                SettingSwitch("Save to Read Later", inReadLater) {
+                    val nowIn = repository.stateStore.toggleReadLater(comic.id)
+                    repository.saveState()
+                    inReadLater = nowIn
                 }
             }
         }
@@ -568,7 +752,7 @@ fun ReaderScreen(
         AlertDialog(
             onDismissRequest = { showJumpDialog = false },
             containerColor = SurfaceElevated,
-            title = { Text("Jump to Page", color = TextPrimary) },
+            title = { Text("Jump to Page", color = TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 OutlinedTextField(
                     value = jumpInput,
@@ -587,7 +771,7 @@ fun ReaderScreen(
                         .coerceIn(0, (slots.size - 1).coerceAtLeast(0))
                     showJumpDialog = false
                 }) {
-                    Text("Go", color = accent)
+                    Text("Go", color = accent, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -600,26 +784,44 @@ fun ReaderScreen(
 }
 
 @Composable
-private fun MiniPill(text: String, active: Boolean, onClick: () -> Unit) {
+private fun SheetGroupLabel(text: String) {
+    Text(
+        text = text,
+        color = TextMuted,
+        fontSize = 10.5.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 1.sp,
+        modifier = Modifier.padding(bottom = 8.dp)
+    )
+}
+
+@Composable
+private fun MiniPill(
+    text: String,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
     val accent = MaterialTheme.colorScheme.primary
     Surface(
-        color = if (active) accent.copy(alpha = 0.22f) else SurfaceElevated,
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier
+        color = if (active) accent.copy(alpha = 0.22f) else Color(0x14FFFFFF),
+        shape = RoundedCornerShape(RadiusPill),
+        modifier = modifier
             .border(
                 1.dp,
-                if (active) accent else SurfaceBorder,
-                RoundedCornerShape(10.dp)
+                if (active) accent.copy(alpha = 0.65f) else SurfaceBorder,
+                RoundedCornerShape(RadiusPill)
             )
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(RadiusPill))
             .clickable(onClick = onClick)
     ) {
         Text(
             text = text,
-            color = if (active) accent else TextMuted,
-            fontSize = 11.sp,
+            color = if (active) accent else TextPrimary,
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
         )
     }
 }
@@ -633,13 +835,13 @@ private fun SettingSlider(
     onChange: (Float) -> Unit
 ) {
     val accent = MaterialTheme.colorScheme.primary
-    Column(modifier = Modifier.padding(vertical = 4.dp)) {
+    Column(modifier = Modifier.padding(vertical = 3.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(text = label, color = TextPrimary, fontSize = 14.sp)
-            Text(text = valueText, color = accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(text = label, color = TextPrimary, fontSize = 13.5.sp)
+            Text(text = valueText, color = accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
         }
         Slider(
             value = value,
@@ -647,7 +849,8 @@ private fun SettingSlider(
             valueRange = range,
             colors = SliderDefaults.colors(
                 thumbColor = accent,
-                activeTrackColor = accent
+                activeTrackColor = accent,
+                inactiveTrackColor = Color(0x28FFFFFF)
             )
         )
     }
@@ -660,16 +863,16 @@ private fun SettingSwitch(label: String, checked: Boolean, onChange: (Boolean) -
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onChange(!checked) }
-            .padding(vertical = 6.dp),
+            .padding(vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(text = label, color = TextPrimary, fontSize = 14.sp)
+        Text(text = label, color = TextPrimary, fontSize = 13.5.sp)
         Switch(
             checked = checked,
             onCheckedChange = onChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color(0xFF0A0A0C),
+                checkedThumbColor = AccentInk,
                 checkedTrackColor = accent
             )
         )

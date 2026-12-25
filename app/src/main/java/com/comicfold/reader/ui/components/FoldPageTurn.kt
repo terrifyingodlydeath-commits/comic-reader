@@ -79,9 +79,11 @@ class FoldCurlController(
     var direction by mutableStateOf(FfiReadingDirection.LTR)
     var slotIndex by mutableIntStateOf(0)
     var slotCount by mutableIntStateOf(1)
+    var lastStepDelta by mutableIntStateOf(1)
 
     fun triggerTurn(delta: Int, grabY: Float? = null): Boolean {
         if (engine.isBusy()) return false
+        lastStepDelta = if (delta >= 0) 1 else -1
         val started = engine.triggerAnimatedTurn(
             slotIndex = slotIndex.toUInt(),
             slotCount = slotCount.toUInt(),
@@ -329,6 +331,7 @@ fun FoldPageTurnView(
                             if (ok) {
                                 dragStarted = true
                                 controller.isDragging = true
+                                controller.lastStepDelta = if (delta >= 0) 1 else -1
                                 if (settings.haptics) onHapticTick(true)
                             } else {
                                 break
@@ -394,10 +397,15 @@ fun FoldPageTurnView(
                 nc.save()
                 nc.translate(fit.originX, fit.originY)
 
+                // Subtle dark page frame backing matching v2.1 #101014
+                shadowPaint.shader = null
+                shadowPaint.color = android.graphics.Color.rgb(16, 16, 20)
+                nc.drawRect(0f, 0f, frameW, fit.pageH, shadowPaint)
+
                 if (curlFrame == null) {
                     drawFullSlot(nc, slot, fit.pageW, fit.pageH, isDual, settings, resolvePage, paint)
                     if (isDual && settings.gutterShadow > 0f) {
-                        drawGutterShadow(nc, fit.pageW, fit.pageH, settings.gutterShadow / 100f, shadowPaint)
+                        drawGutterShadow(nc, frameW, fit.pageH, settings.gutterShadow / 100f, shadowPaint)
                     }
                 } else {
                     drawCurledFrame(
@@ -409,6 +417,7 @@ fun FoldPageTurnView(
                         pageH = fit.pageH,
                         frameW = frameW,
                         isDual = isDual,
+                        stepDelta = controller.lastStepDelta,
                         settings = settings,
                         resolvePage = resolvePage,
                         bitmapPaint = paint,
@@ -609,6 +618,7 @@ private fun drawCurledFrame(
     pageH: Float,
     frameW: Float,
     isDual: Boolean,
+    stepDelta: Int,
     settings: FfiReaderSettings,
     resolvePage: (Int) -> PageRenderAsset?,
     bitmapPaint: Paint,
@@ -617,137 +627,327 @@ private fun drawCurledFrame(
     path: Path,
     matrix: Matrix
 ) {
-    // 1. Draw the stationary opposite page in dual-spread mode
+    val nx = frame.creaseNormal.x
+    val ny = frame.creaseNormal.y
+    val mx = frame.creaseMid.x
+    val my = frame.creaseMid.y
+    val progress = frame.progress.coerceIn(0f, 1f)
+    val env = frame.env.coerceIn(0f, 1f)
+    val maxDepth = frame.maxFlapDepth
+    val blurOx = if (frame.hasMotionBlur) frame.blurOx else 0f
+    val blurOy = if (frame.hasMotionBlur) frame.blurOy else 0f
+
     if (isDual) {
-        if (frame.isRightTurn) {
+        val isRight = frame.isRightTurn
+        val pageOriginX = if (isRight) pageW else 0f
+        val curRef = if (isRight) currentSlot.right else currentSlot.left
+        val underRef = if (isRight) destSlot?.right else destSlot?.left
+        val backRef = if (isRight) destSlot?.left else destSlot?.right
+
+        // 0. Draw stationary opposite page in dual-spread mode
+        if (isRight) {
             currentSlot.left?.let { drawPageRef(canvas, it, 0f, 0f, pageW, pageH, settings.autoCrop, resolvePage, bitmapPaint) }
         } else {
             currentSlot.right?.let { drawPageRef(canvas, it, pageW, 0f, pageW, pageH, settings.autoCrop, resolvePage, bitmapPaint) }
         }
-    }
 
-    // 2. Clip and draw the flat (unturned) portion of the turning page
-    if (frame.flatPoly.size >= 3) {
-        buildPath(path, frame.flatPoly)
-        canvas.save()
-        canvas.clipPath(path)
-        drawFullSlot(canvas, currentSlot, pageW, pageH, isDual, settings, resolvePage, bitmapPaint)
-        canvas.restore()
-    }
-
-    // 3. Clip and draw the revealed destination page underneath the crease
-    if (frame.revPoly.size >= 3) {
-        buildPath(path, frame.revPoly)
-        canvas.save()
-        canvas.clipPath(path)
-        if (destSlot != null) {
-            drawFullSlot(canvas, destSlot, pageW, pageH, isDual, settings, resolvePage, bitmapPaint)
+        // 1. Revealed underlying page in revPoly + cast shadow from crease
+        if (frame.revPoly.size >= 3) {
+            buildPath(path, frame.revPoly)
+            canvas.save()
+            canvas.clipPath(path)
+            underRef?.let { drawPageRef(canvas, it, pageOriginX, 0f, pageW, pageH, settings.autoCrop, resolvePage, bitmapPaint) }
+            val shW = (pageW * 0.24f * (1f - progress * 0.45f)).coerceAtLeast(18f)
+            val shAlpha = (0.48f * kotlin.math.sin(progress * Math.PI.toFloat() * 0.92f) * 255f)
+                .toInt().coerceIn(0, 160)
+            shadowPaint.shader = LinearGradient(
+                mx, my,
+                mx + nx * shW, my + ny * shW,
+                android.graphics.Color.argb(shAlpha, 0, 0, 0),
+                android.graphics.Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, frameW, pageH, shadowPaint)
+            canvas.restore()
         }
-        // Crease cast shadow onto revealed page
-        val nx = frame.creaseNormal.x
-        val ny = frame.creaseNormal.y
-        val mx = frame.creaseMid.x
-        val my = frame.creaseMid.y
-        val shadowLen = (frame.maxFlapDepth * 0.45f).coerceIn(18f, 110f)
-        val alpha = (0.48f * (0.4f + 0.6f * frame.env) * 255f).toInt().coerceIn(0, 150)
-        shadowPaint.shader = LinearGradient(
-            mx, my,
-            mx + nx * shadowLen, my + ny * shadowLen,
-            android.graphics.Color.argb(alpha, 0, 0, 0),
-            android.graphics.Color.TRANSPARENT,
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(0f, 0f, frameW, pageH, shadowPaint)
-        canvas.restore()
-    }
 
-    // 4. Draw folded flap (back of the turning page) with rigid reflection matrix from Rust
-    if (frame.flapPoly.size >= 3) {
-        buildPath(path, frame.flapPoly)
-        canvas.save()
-        canvas.clipPath(path)
-        canvas.drawPath(path, backPaperPaint)
+        // 2. Remaining flat portion of turning page in flatPoly + crease shading
+        if (frame.flatPoly.size >= 3) {
+            buildPath(path, frame.flatPoly)
+            canvas.save()
+            canvas.clipPath(path)
+            curRef?.let { drawPageRef(canvas, it, pageOriginX, 0f, pageW, pageH, settings.autoCrop, resolvePage, bitmapPaint) }
+            val curlShW = (pageW * 0.14f).coerceAtLeast(14f)
+            val darkA = (0.18f * env * 255f).toInt().coerceIn(0, 80)
+            val hiA = (0.14f * env * 255f).toInt().coerceIn(0, 60)
+            shadowPaint.shader = LinearGradient(
+                mx - nx * curlShW, my - ny * curlShW,
+                mx, my,
+                intArrayOf(
+                    android.graphics.Color.TRANSPARENT,
+                    android.graphics.Color.argb(darkA, 0, 0, 0),
+                    android.graphics.Color.argb(hiA, 255, 255, 255)
+                ),
+                floatArrayOf(0f, 0.72f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, frameW, pageH, shadowPaint)
+            canvas.restore()
+        }
 
-        // In dual-page mode, project the opposite page of the destination spread onto the flap back
-        if (isDual && destSlot != null) {
-            val backRef = if (frame.isRightTurn) destSlot.left else destSlot.right
-            val backAsset = backRef?.let { resolvePage(it.pageIndex.toInt()) }
-            if (backAsset != null && !backAsset.bitmap.isRecycled) {
-                val bmp = backAsset.bitmap
-                val refOriginX = if (frame.isRightTurn) pageW * 2f else pageW
-                val mx = frame.creaseMid.x
-                val my = frame.creaseMid.y
-                val rx = refOriginX - mx
-                val ry = -my
+        // 3. Spine gutter shadow BENEATH the flying flap (fixes hinge shadow over page turn)
+        if (settings.gutterShadow > 0f) {
+            drawGutterShadow(canvas, frameW, pageH, (settings.gutterShadow / 100f) * 0.9f, shadowPaint)
+        }
 
-                // Compose reflection * horizontal flip relative to crease line
-                val a = -frame.r00
-                val b = -frame.r10
-                val c = frame.r01
-                val d = frame.r11
-                val tx = mx + frame.r00 * rx + frame.r01 * ry
-                val ty = my + frame.r10 * rx + frame.r11 * ry
+        // 4. Folded back-of-page flap (exact rigid 2D transform, zero mirroring)
+        if (frame.flapPoly.size >= 3 && maxDepth > 0.5f) {
+            buildPath(path, frame.flapPoly)
 
-                matrix.reset()
-                matrix.setValues(
-                    floatArrayOf(
-                        a * (pageW / bmp.width.coerceAtLeast(1)), c * (pageH / bmp.height.coerceAtLeast(1)), tx,
-                        b * (pageW / bmp.width.coerceAtLeast(1)), d * (pageH / bmp.height.coerceAtLeast(1)), ty,
-                        0f, 0f, 1f
+            // Two-layer soft cast shadow underneath the lifted flap
+            val castDist = (pageW * 0.16f * env).coerceAtLeast(14f)
+            shadowPaint.shader = null
+            drawFlapCastShadow(canvas, path, -nx * castDist * 0.72f, -ny * castDist * 0.72f, 0.14f * env, shadowPaint)
+            drawFlapCastShadow(canvas, path, -nx * castDist * 0.28f, -ny * castDist * 0.28f, 0.22f * env, shadowPaint)
+
+            val refOriginX = if (isRight) pageW * 2f else pageW
+            val a = -frame.r00
+            val b = -frame.r10
+            val c = frame.r01
+            val d = frame.r11
+            val e = mx + frame.r00 * (refOriginX - mx) + frame.r01 * (0f - my)
+            val f = my + frame.r10 * (refOriginX - mx) + frame.r11 * (0f - my)
+            matrix.reset()
+            matrix.setValues(floatArrayOf(a, c, e, b, d, f, 0f, 0f, 1f))
+
+            fun drawDualFlapPass(ox: Float, oy: Float, passAlpha: Float, withLighting: Boolean) {
+                canvas.save()
+                if (ox != 0f || oy != 0f) canvas.translate(ox, oy)
+                canvas.clipPath(path)
+                val layerNeeded = passAlpha < 0.999f
+                val saveId = if (layerNeeded) {
+                    canvas.saveLayerAlpha(0f, 0f, frameW, pageH, (passAlpha * 255f).toInt().coerceIn(0, 255))
+                } else -1
+
+                backPaperPaint.color = android.graphics.Color.rgb(232, 228, 218)
+                canvas.drawPath(path, backPaperPaint)
+
+                if (backRef != null) {
+                    canvas.save()
+                    canvas.concat(matrix)
+                    drawPageRef(canvas, backRef, 0f, 0f, pageW, pageH, settings.autoCrop, resolvePage, bitmapPaint)
+                    canvas.restore()
+                }
+
+                if (withLighting) {
+                    val rollW = maxDepth.coerceAtMost((pageW * 0.3f).coerceAtLeast(24f))
+                    shadowPaint.shader = LinearGradient(
+                        mx - nx * rollW, my - ny * rollW,
+                        mx, my,
+                        intArrayOf(
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.argb((0.18f * env * 255f).toInt().coerceIn(0, 80), 255, 255, 255),
+                            android.graphics.Color.argb((0.16f * env * 255f).toInt().coerceIn(0, 80), 0, 0, 0),
+                            android.graphics.Color.argb((0.34f * env * 255f).toInt().coerceIn(0, 120), 0, 0, 0)
+                        ),
+                        floatArrayOf(0f, 0.55f, 0.84f, 1f),
+                        Shader.TileMode.CLAMP
                     )
-                )
-                canvas.drawBitmap(bmp, matrix, bitmapPaint)
+                    canvas.drawRect(-frameW, -pageH, frameW * 2f, pageH * 2f, shadowPaint)
+                }
+
+                if (saveId >= 0) canvas.restoreToCount(saveId)
+                canvas.restore()
             }
+
+            if (frame.hasMotionBlur) {
+                drawDualFlapPass(-blurOx * 0.9f, -blurOy * 0.9f, 0.08f, false)
+                drawDualFlapPass(-blurOx * 0.45f, -blurOy * 0.45f, 0.15f, false)
+            }
+            drawDualFlapPass(0f, 0f, 1f, true)
+
+            // Crisp paper-edge highlight along flap edges
+            shadowPaint.shader = null
+            shadowPaint.style = Paint.Style.STROKE
+            shadowPaint.strokeWidth = 1.25f
+            shadowPaint.color = android.graphics.Color.argb((0.32f * env * 255f).toInt().coerceIn(0, 120), 255, 255, 255)
+            canvas.drawPath(path, shadowPaint)
+            shadowPaint.style = Paint.Style.FILL
+        }
+    } else {
+        // Single-page mode: arbitrary-angle peel + warm reverse paper + mirrored ink bleed-through
+        val forward = stepDelta > 0
+        val turningRef = if (forward) currentSlot.left else destSlot?.left
+        val underRef = if (forward) destSlot?.left else currentSlot.left
+
+        if (frame.revPoly.size >= 3) {
+            buildPath(path, frame.revPoly)
+            canvas.save()
+            canvas.clipPath(path)
+            underRef?.let { drawPageRef(canvas, it, 0f, 0f, pageW, pageH, settings.autoCrop, resolvePage, bitmapPaint) }
+            val shW = (pageW * 0.26f * (1f - progress * 0.4f)).coerceAtLeast(20f)
+            val shAlpha = (0.5f * kotlin.math.sin(progress * Math.PI.toFloat() * 0.9f) * 255f)
+                .toInt().coerceIn(0, 160)
+            shadowPaint.shader = LinearGradient(
+                mx, my,
+                mx + nx * shW, my + ny * shW,
+                android.graphics.Color.argb(shAlpha, 0, 0, 0),
+                android.graphics.Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, pageW, pageH, shadowPaint)
+            canvas.restore()
         }
 
-        // Paper highlight & curl shading gradient along fold normal
-        val nx = frame.creaseNormal.x
-        val ny = frame.creaseNormal.y
-        val mx = frame.creaseMid.x
-        val my = frame.creaseMid.y
-        val depth = frame.maxFlapDepth.coerceAtLeast(24f)
-        shadowPaint.shader = LinearGradient(
-            mx, my,
-            mx - nx * depth, my - ny * depth,
-            intArrayOf(
-                android.graphics.Color.argb(65, 0, 0, 0),
-                android.graphics.Color.argb(42, 255, 255, 255),
-                android.graphics.Color.argb(28, 0, 0, 0)
-            ),
-            floatArrayOf(0f, 0.25f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawPath(path, shadowPaint)
-        canvas.restore()
-    }
+        if (frame.flatPoly.size >= 3) {
+            buildPath(path, frame.flatPoly)
+            canvas.save()
+            canvas.clipPath(path)
+            turningRef?.let { drawPageRef(canvas, it, 0f, 0f, pageW, pageH, settings.autoCrop, resolvePage, bitmapPaint) }
+            canvas.restore()
+        }
 
-    // 5. Center spine gutter shadow in dual mode
-    if (isDual && settings.gutterShadow > 0f) {
-        drawGutterShadow(canvas, pageW, pageH, settings.gutterShadow / 100f, shadowPaint)
+        if (frame.flapPoly.size >= 3 && maxDepth > 0.5f) {
+            buildPath(path, frame.flapPoly)
+
+            val castDist = (pageW * 0.16f * env).coerceAtLeast(14f)
+            shadowPaint.shader = null
+            drawFlapCastShadow(canvas, path, -nx * castDist * 0.72f, -ny * castDist * 0.72f, 0.14f * env, shadowPaint)
+            drawFlapCastShadow(canvas, path, -nx * castDist * 0.28f, -ny * castDist * 0.28f, 0.22f * env, shadowPaint)
+
+            // Reflection transform for mirrored ink bleed-through
+            val te = mx - frame.r00 * mx - frame.r01 * my
+            val tf = my - frame.r10 * mx - frame.r11 * my
+            matrix.reset()
+            matrix.setValues(floatArrayOf(frame.r00, frame.r01, te, frame.r10, frame.r11, tf, 0f, 0f, 1f))
+
+            fun renderSingleFlapPass(ox: Float, oy: Float, passAlpha: Float, withLighting: Boolean) {
+                canvas.save()
+                if (ox != 0f || oy != 0f) canvas.translate(ox, oy)
+                canvas.clipPath(path)
+                val saveId = if (passAlpha < 0.999f) {
+                    canvas.saveLayerAlpha(0f, 0f, pageW, pageH, (passAlpha * 255f).toInt().coerceIn(0, 255))
+                } else -1
+
+                // Warm paper gradient (#e6dfd1 -> #f0ebe0 -> #ccc3b2)
+                shadowPaint.shader = LinearGradient(
+                    mx - nx * maxDepth, my - ny * maxDepth,
+                    mx, my,
+                    intArrayOf(
+                        android.graphics.Color.rgb(0xE6, 0xDF, 0xD1),
+                        android.graphics.Color.rgb(0xF0, 0xEB, 0xE0),
+                        android.graphics.Color.rgb(0xCC, 0xC3, 0xB2)
+                    ),
+                    floatArrayOf(0f, 0.65f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(-pageW, -pageH, pageW * 2f, pageH * 2f, shadowPaint)
+
+                // Mirrored ink bleed-through (16% alpha)
+                if (turningRef != null) {
+                    val bleedSave = canvas.saveLayerAlpha(0f, 0f, pageW, pageH, (0.16f * 255f).toInt())
+                    canvas.concat(matrix)
+                    drawPageRef(canvas, turningRef, 0f, 0f, pageW, pageH, settings.autoCrop, resolvePage, bitmapPaint)
+                    canvas.restoreToCount(bleedSave)
+                }
+
+                if (withLighting) {
+                    val rollW = maxDepth.coerceAtMost((pageW * 0.26f).coerceAtLeast(22f))
+                    shadowPaint.shader = LinearGradient(
+                        mx - nx * rollW, my - ny * rollW,
+                        mx, my,
+                        intArrayOf(
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.argb((0.28f * env * 255f).toInt().coerceIn(0, 100), 255, 255, 255),
+                            android.graphics.Color.argb((0.25f * env * 255f).toInt().coerceIn(0, 100), 0, 0, 0)
+                        ),
+                        floatArrayOf(0f, 0.55f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                    canvas.drawRect(-pageW, -pageH, pageW * 2f, pageH * 2f, shadowPaint)
+                }
+
+                if (saveId >= 0) canvas.restoreToCount(saveId)
+                canvas.restore()
+            }
+
+            if (frame.hasMotionBlur) {
+                renderSingleFlapPass(-blurOx * 0.85f, -blurOy * 0.85f, 0.12f, false)
+                renderSingleFlapPass(-blurOx * 0.4f, -blurOy * 0.4f, 0.22f, false)
+            }
+            renderSingleFlapPass(0f, 0f, 1f, true)
+
+            shadowPaint.shader = null
+            shadowPaint.style = Paint.Style.STROKE
+            shadowPaint.strokeWidth = 1.25f
+            shadowPaint.color = android.graphics.Color.argb((0.36f * env * 255f).toInt().coerceIn(0, 130), 255, 255, 255)
+            canvas.drawPath(path, shadowPaint)
+            shadowPaint.style = Paint.Style.FILL
+        }
     }
+}
+
+private fun drawFlapCastShadow(
+    canvas: android.graphics.Canvas,
+    path: Path,
+    dx: Float,
+    dy: Float,
+    alpha: Float,
+    paint: Paint
+) {
+    val a = (alpha * 255f).toInt().coerceIn(0, 120)
+    if (a <= 0) return
+    canvas.save()
+    canvas.translate(dx, dy)
+    paint.color = android.graphics.Color.argb(a, 0, 0, 0)
+    canvas.drawPath(path, paint)
+    canvas.restore()
 }
 
 private fun drawGutterShadow(
     canvas: android.graphics.Canvas,
-    spineX: Float,
-    pageH: Float,
-    intensity: Float,
+    frameW: Float,
+    frameH: Float,
+    strength: Float,
     paint: Paint
 ) {
-    val halfW = (spineX * 0.09f).coerceIn(14f, 46f)
-    val a = (intensity * 0.45f * 255f).toInt().coerceIn(0, 140)
+    if (strength <= 0f) return
+    val spineX = frameW * 0.5f
+    val span = (frameW * 0.055f).coerceAtLeast(18f)
+
+    // Left page crease shadow
     paint.shader = LinearGradient(
-        spineX - halfW, 0f,
-        spineX + halfW, 0f,
+        spineX - span, 0f,
+        spineX, 0f,
         intArrayOf(
             android.graphics.Color.TRANSPARENT,
-            android.graphics.Color.argb(a, 0, 0, 0),
-            android.graphics.Color.TRANSPARENT
+            android.graphics.Color.argb((0.16f * strength * 255f).toInt().coerceIn(0, 255), 0, 0, 0),
+            android.graphics.Color.argb((0.46f * strength * 255f).toInt().coerceIn(0, 255), 0, 0, 0)
         ),
-        floatArrayOf(0f, 0.5f, 1f),
+        floatArrayOf(0f, 0.75f, 1f),
         Shader.TileMode.CLAMP
     )
-    canvas.drawRect(spineX - halfW, 0f, spineX + halfW, pageH, paint)
+    canvas.drawRect(spineX - span, 0f, spineX, frameH, paint)
+
+    // Right page crease shadow with subtle spine specular highlight
+    paint.shader = LinearGradient(
+        spineX, 0f,
+        spineX + span, 0f,
+        intArrayOf(
+            android.graphics.Color.argb((0.42f * strength * 255f).toInt().coerceIn(0, 255), 0, 0, 0),
+            android.graphics.Color.argb((0.06f * strength * 255f).toInt().coerceIn(0, 255), 255, 255, 255),
+            android.graphics.Color.argb((0.08f * strength * 255f).toInt().coerceIn(0, 255), 0, 0, 0),
+            android.graphics.Color.TRANSPARENT
+        ),
+        floatArrayOf(0f, 0.22f, 0.38f, 1f),
+        Shader.TileMode.CLAMP
+    )
+    canvas.drawRect(spineX, 0f, spineX + span, frameH, paint)
+
+    // Crisp 1px spine hairline
+    paint.shader = null
+    paint.color = android.graphics.Color.argb((0.38f * strength * 255f).toInt().coerceIn(0, 255), 0, 0, 0)
+    canvas.drawRect(spineX - 0.5f, 0f, spineX + 0.5f, frameH, paint)
 }
 
 private fun buildPath(path: Path, points: List<FfiPoint2D>) {
